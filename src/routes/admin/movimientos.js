@@ -106,36 +106,39 @@ export default async function movimientosRoutes(app) {
     }
   })
 
-  // GET /api/admin/movimientos/balance-mensual — Balance por mes
-  app.get('/balance-mensual', admin, async () => {
+  // GET /api/admin/movimientos/balance-mensual?anio=2026 — Balance por mes
+  // Devuelve siempre los 12 meses del año (enero → diciembre, en español),
+  // con 0 en los meses sin movimientos. Sin `anio`, usa el año actual.
+  // Los nombres se arman acá y no con to_char(..., 'Mon') porque ese
+  // depende del idioma de PostgreSQL (salía en inglés).
+  const MESES_CORTOS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic']
+
+  app.get('/balance-mensual', admin, async (req) => {
+    const anio = Number(req.query.anio) || new Date().getFullYear()
+
     const { rows } = await query(`
       SELECT
-        to_char(m.fecha_m, 'Mon') AS mes,
-        EXTRACT(MONTH FROM m.fecha_m) AS mes_num,
-        EXTRACT(YEAR FROM m.fecha_m) AS año,
+        EXTRACT(MONTH FROM m.fecha_m)::int AS mes_num,
         m.tipo_m,
         SUM(m.monto_m) AS total
       FROM movimientos m
       WHERE m.anulado_m = false
-      GROUP BY EXTRACT(YEAR FROM m.fecha_m), EXTRACT(MONTH FROM m.fecha_m),
-               to_char(m.fecha_m, 'Mon'), m.tipo_m
-      ORDER BY año DESC, mes_num DESC
-    `)
+        AND EXTRACT(YEAR FROM m.fecha_m) = $1
+      GROUP BY EXTRACT(MONTH FROM m.fecha_m), m.tipo_m
+    `, [anio])
 
-    const balances = {}
+    const balances = MESES_CORTOS.map((mes, i) => ({ mes, mes_num: i + 1, ingresos: 0, egresos: 0 }))
     rows.forEach(row => {
-      const key = `${row.mes} ${row.año}`
-      if (!balances[key]) {
-        balances[key] = { mes: row.mes, ingresos: 0, egresos: 0 }
-      }
+      const balance = balances[row.mes_num - 1]
+      if (!balance) return
       if (row.tipo_m === 'Ingreso') {
-        balances[key].ingresos += parseFloat(row.total)
+        balance.ingresos += parseFloat(row.total)
       } else {
-        balances[key].egresos += parseFloat(row.total)
+        balance.egresos += parseFloat(row.total)
       }
     })
 
-    return Object.values(balances)
+    return balances
   })
 
   // GET /api/admin/movimientos/categorias — Listar categorías

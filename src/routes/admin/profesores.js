@@ -45,6 +45,23 @@ export default async function profesoresRoutes(app) {
     }));
   });
 
+  // GET /api/admin/profesores/opciones
+  // Lista mínima (id + nombre) de profesores activos para los desplegables de
+  // asignación de horarios. La usa el Editor, que no tiene acceso al listado
+  // completo de arriba (DNI, contratos, apto médico), por eso va con el
+  // permiso de horarios y no con el rol Administrador.
+  app.get("/opciones", {
+    preHandler: [app.authenticate, app.requierePermiso("horarios.gestionar")],
+  }, async () => {
+    const { rows } = await query(`
+      SELECT id_profesor, nomap_p
+      FROM profesores
+      WHERE activo_p = true
+      ORDER BY nomap_p
+    `);
+    return rows;
+  });
+
   // GET /api/admin/profesores/:id
   app.get("/:id", admin, async (req, reply) => {
     const { rows } = await query(
