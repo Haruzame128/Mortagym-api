@@ -246,7 +246,8 @@ export default async function profesoresRoutes(app) {
        FROM horarios h
        JOIN actividades a ON a.id_actividad = h.id_actividad
        JOIN disciplinas d ON d.id_disciplina = a.id_disciplina
-       JOIN inscripcion i ON i.id_horario = h.id_horario
+       JOIN inscripcion_horarios ih ON ih.id_horario = h.id_horario
+       JOIN inscripcion i ON i.id_inscripto = ih.id_inscripto
        JOIN clientes c ON c.id_cliente = i.id_cliente
        JOIN usuarios u ON u.id_usuario = c.id_usuario
        LEFT JOIN LATERAL (

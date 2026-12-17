@@ -58,11 +58,20 @@ export default async function reservasRoutes(app) {
         const { rows: [c] } = await db.query(
           `SELECT id_cliente FROM clientes WHERE id_usuario = $1`, [req.user.id]
         )
-        if (!c) return reply.code(403).send({ error: 'Cliente no encontrado' })
+        if (!c) {
+          await db.query('ROLLBACK')
+          return reply.code(403).send({ error: 'Cliente no encontrado' })
+        }
         id_cliente = c.id_cliente
       } else if (!id_cliente) {
         await db.query('ROLLBACK')
         return reply.code(400).send({ error: 'id_cliente es requerido' })
+      } else {
+        const { rows: [c] } = await db.query(`SELECT 1 FROM clientes WHERE id_cliente = $1`, [id_cliente])
+        if (!c) {
+          await db.query('ROLLBACK')
+          return reply.code(404).send({ error: 'Cliente no encontrado' })
+        }
       }
 
       // Verificar cupos con lock
@@ -70,8 +79,12 @@ export default async function reservasRoutes(app) {
         `SELECT cupo_maximo, cupo_actual FROM horarios WHERE id_horario = $1 FOR UPDATE`,
         [id_horario]
       )
-      if (!horario) return reply.code(404).send({ error: 'Horario no encontrado' })
-      if (horario.cupo_actual >= horario.cupo_maximo) {
+      if (!horario) {
+        await db.query('ROLLBACK')
+        return reply.code(404).send({ error: 'Horario no encontrado' })
+      }
+      // int8 llega como string: comparar como número ("3" >= "10" da true)
+      if (Number(horario.cupo_actual) >= Number(horario.cupo_maximo)) {
         await db.query('ROLLBACK')
         return reply.code(409).send({ error: 'No hay cupos disponibles' })
       }
@@ -111,7 +124,8 @@ export default async function reservasRoutes(app) {
   // DELETE /api/reservas/musculacion/:id — cancelar reserva de musculación
   // Cliente puede cancelar su propia reserva; admin puede cancelar cualquiera
   app.delete('/musculacion/:id', {
-    preHandler: [app.authenticate]
+    preHandler: [app.authenticate, app.authorize('Cliente', 'Administrador', 'Recepcion')],
+    schema: { params: { type: 'object', properties: { id: { type: 'integer', minimum: 1 } } } },
   }, async (req, reply) => {
     const { rows: [reserva] } = await query(
       `SELECT r.*, c.id_usuario FROM reserva_musculacion r
@@ -121,7 +135,9 @@ export default async function reservasRoutes(app) {
     )
     if (!reserva) return reply.code(404).send({ error: 'Reserva no encontrada' })
 
-    if (req.user.rol === 'Cliente' && reserva.id_usuario !== req.user.id) {
+    // id_usuario es int8 (llega como string): sin Number, un cliente nunca
+    // coincidía consigo mismo y no podía cancelar ni su propia reserva.
+    if (req.user.rol === 'Cliente' && Number(reserva.id_usuario) !== Number(req.user.id)) {
       return reply.code(403).send({ error: 'Sin permisos para cancelar esta reserva' })
     }
 
@@ -129,7 +145,7 @@ export default async function reservasRoutes(app) {
     try {
       await db.query('BEGIN')
       await db.query(`DELETE FROM reserva_musculacion WHERE id_reserva_musculacion = $1`, [req.params.id])
-      await db.query(`UPDATE horarios SET cupo_actual = cupo_actual - 1 WHERE id_horario = $1`, [reserva.id_horario])
+      await db.query(`UPDATE horarios SET cupo_actual = GREATEST(cupo_actual - 1, 0) WHERE id_horario = $1`, [reserva.id_horario])
       await db.query('COMMIT')
       return { message: 'Reserva cancelada' }
     } catch(e) {

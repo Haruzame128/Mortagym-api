@@ -45,9 +45,15 @@ export default async function profesorRoutes(app) {
       JOIN horarios h    ON h.id_profesor  = p.id_profesor
       JOIN actividades a ON a.id_actividad = h.id_actividad
       JOIN disciplinas d ON d.id_disciplina = a.id_disciplina
-      JOIN inscripcion i ON i.id_actividad = a.id_actividad AND i.id_horario = h.id_horario
+      JOIN inscripcion_horarios ih ON ih.id_horario = h.id_horario
+      JOIN inscripcion i ON i.id_inscripto = ih.id_inscripto AND i.id_actividad = a.id_actividad
       JOIN clientes c    ON c.id_cliente   = i.id_cliente
-      LEFT JOIN suscripciones s ON s.id_inscripto = i.id_inscripto
+      LEFT JOIN LATERAL (
+        SELECT s2.cantidad_dias FROM suscripciones s2
+        WHERE s2.id_inscripto = i.id_inscripto
+        ORDER BY s2.fecha_s DESC, s2.id_suscripcion DESC
+        LIMIT 1
+      ) s ON true
       WHERE p.id_profesor = $1 AND c.activo_c = true
       ORDER BY c.nomap_c
     `,
@@ -163,7 +169,8 @@ export default async function profesorRoutes(app) {
       } = await query(
         `SELECT 1 FROM horarios h
          JOIN actividades a ON a.id_actividad = h.id_actividad
-         JOIN inscripcion i ON i.id_actividad = a.id_actividad AND i.id_horario = h.id_horario
+         JOIN inscripcion_horarios ih ON ih.id_horario = h.id_horario
+         JOIN inscripcion i ON i.id_inscripto = ih.id_inscripto AND i.id_actividad = a.id_actividad
          WHERE h.id_profesor = $1 AND i.id_cliente = $2
          LIMIT 1`,
         [id_profesor, id_cliente],

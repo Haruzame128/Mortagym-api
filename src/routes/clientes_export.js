@@ -5,16 +5,8 @@ import { query } from '../config/database.js'
 // cliente) y el PIN alternativo, para que el agente local las sincronice y
 // pueda identificar offline. Se protege con una clave compartida (distinta
 // de la que usa el resto de la app) para que nadie más en la red pueda
-// descargar el padrón. Si no hay clave configurada, no se exige (para no
-// romper el desarrollo local).
-const verificarClaveAgente = (req, reply, done) => {
-  const clave = process.env.AGENT_API_KEY
-  if (!clave) return done()
-  if (req.headers['x-agent-key'] !== clave) {
-    return reply.code(401).send({ error: 'Clave de agente inválida' })
-  }
-  done()
-}
+// descargar el padrón.
+import { verificarClaveAgente } from '../hooks/claveAgente.js'
 
 export default async function clientesExportRoutes(app) {
 

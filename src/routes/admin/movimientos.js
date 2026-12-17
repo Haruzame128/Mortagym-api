@@ -8,6 +8,45 @@ export default async function movimientosRoutes(app) {
   const TIPO_M = ['Ingreso', 'Egreso']
   const MEDIO_PAGO_M = ['Efectivo', 'Debito', 'Transferencia', 'Credito', 'Otro']
 
+  const esRecepcion = (req) => req.user.rol === 'Recepcion'
+  const paramsId = { type: 'object', properties: { id: { type: 'integer', minimum: 1 } } }
+
+  // La categoría tiene que existir y ser del mismo tipo que el movimiento
+  // (un Egreso en una categoría de Ingreso descuadra los reportes).
+  const validarCategoria = async (reply, id_categoria, tipo_m) => {
+    const { rows: [cat] } = await query(
+      `SELECT tipo_cm FROM categorias_movimiento WHERE id_categoria = $1`, [id_categoria])
+    if (!cat) { reply.code(400).send({ error: 'La categoría no existe' }); return false }
+    if (tipo_m && cat.tipo_cm !== tipo_m) {
+      reply.code(400).send({ error: `La categoría es de tipo ${cat.tipo_cm}, no ${tipo_m}` }); return false
+    }
+    return true
+  }
+
+  // Reglas para editar/anular un movimiento existente:
+  //  - Recepción solo toca lo que cargó ella;
+  //  - los Automáticos (cuotas, sueldos, matrículas) no se editan, y solo un
+  //    Administrador los anula (vienen de otra pantalla y quedarían desfasados).
+  // Devuelve el movimiento o null si ya respondió el error.
+  const movimientoEditable = async (req, reply, { anular = false } = {}) => {
+    const { rows: [mov] } = await query(
+      `SELECT id_movimiento, id_usuario, origen_m, tipo_m, id_categoria FROM movimientos
+       WHERE id_movimiento = $1 AND anulado_m = false`, [req.params.id])
+    if (!mov) { reply.code(404).send({ error: 'Movimiento no encontrado' }); return null }
+    if (esRecepcion(req) && Number(mov.id_usuario) !== Number(req.user.id)) {
+      reply.code(403).send({ error: 'Solo podés modificar los movimientos que cargaste vos' }); return null
+    }
+    if (mov.origen_m === 'Automatico') {
+      if (!anular) {
+        reply.code(409).send({ error: 'Los movimientos automáticos (cuotas, sueldos, matrículas) no se editan' }); return null
+      }
+      if (esRecepcion(req)) {
+        reply.code(403).send({ error: 'Solo un Administrador puede anular un movimiento automático' }); return null
+      }
+    }
+    return mov
+  }
+
   // GET /api/admin/movimientos — Listar todos los movimientos
   app.get('/', admin, async (req) => {
     const { tipo, fecha_desde, fecha_hasta, categoria } = req.query
@@ -76,6 +115,12 @@ export default async function movimientosRoutes(app) {
     `
     const params = []
 
+    // Igual que el listado: Recepción solo ve los totales de lo que cargó
+    if (esRecepcion(req)) {
+      sql += ` AND m.id_usuario = $${params.length + 1}`
+      params.push(req.user.id)
+    }
+
     if (fecha_desde) {
       sql += ` AND m.fecha_m >= $${params.length + 1}`
       params.push(fecha_desde)
@@ -115,6 +160,7 @@ export default async function movimientosRoutes(app) {
 
   app.get('/balance-mensual', admin, async (req) => {
     const anio = Number(req.query.anio) || new Date().getFullYear()
+    const soloPropios = esRecepcion(req)
 
     const { rows } = await query(`
       SELECT
@@ -124,8 +170,9 @@ export default async function movimientosRoutes(app) {
       FROM movimientos m
       WHERE m.anulado_m = false
         AND EXTRACT(YEAR FROM m.fecha_m) = $1
+        ${soloPropios ? 'AND m.id_usuario = $2' : ''}
       GROUP BY EXTRACT(MONTH FROM m.fecha_m), m.tipo_m
-    `, [anio])
+    `, soloPropios ? [anio, req.user.id] : [anio])
 
     const balances = MESES_CORTOS.map((mes, i) => ({ mes, mes_num: i + 1, ingresos: 0, egresos: 0 }))
     rows.forEach(row => {
@@ -170,6 +217,7 @@ export default async function movimientosRoutes(app) {
     }
   }, async (req, reply) => {
     const { id_categoria, tipo_m, monto_m, descripcion_m, medio_pago_m, fecha_m } = req.body
+    if (!(await validarCategoria(reply, id_categoria, tipo_m))) return reply
 
     const { rows: [movimiento] } = await query(`
       INSERT INTO movimientos (
@@ -196,6 +244,7 @@ export default async function movimientosRoutes(app) {
   app.put('/:id', {
     ...admin,
     schema: {
+      params: paramsId,
       body: {
         type: 'object',
         properties: {
@@ -210,6 +259,13 @@ export default async function movimientosRoutes(app) {
   }, async (req, reply) => {
     const { id } = req.params
     const { id_categoria, tipo_m, monto_m, descripcion_m, medio_pago_m } = req.body
+
+    const actual = await movimientoEditable(req, reply)
+    if (!actual) return reply
+    if (id_categoria !== undefined || tipo_m !== undefined) {
+      const ok = await validarCategoria(reply, id_categoria ?? actual.id_categoria, tipo_m ?? actual.tipo_m)
+      if (!ok) return reply
+    }
 
     const updates = []
     const params = [id]
@@ -265,8 +321,9 @@ export default async function movimientosRoutes(app) {
   })
 
   // DELETE /api/admin/movimientos/:id — Anular movimiento (soft delete)
-  app.delete('/:id', admin, async (req, reply) => {
+  app.delete('/:id', { ...admin, schema: { params: paramsId } }, async (req, reply) => {
     const { id } = req.params
+    if (!(await movimientoEditable(req, reply, { anular: true }))) return reply
 
     const { rows } = await query(`
       UPDATE movimientos

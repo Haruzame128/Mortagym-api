@@ -1,4 +1,5 @@
 import { query } from "../config/database.js";
+import { HORARIOS_DE_INSCRIPCION_SQL } from "../services/inscripcionHorarios.js";
 
 export default async function perfilRoutes(app) {
   const cliente = { preHandler: [app.authenticate, app.authorize("Cliente")] };
@@ -41,6 +42,7 @@ export default async function perfilRoutes(app) {
       SELECT i.id_inscripto, a.nombre_a, d.nombre_d, d.tipo_d,
              h.dia_h, h.hora_h,
              p.nomap_p AS profesor,
+             COALESCE(hs.horarios, '[]'::json) AS horarios, hs.horarios_texto,
              s.pago_s, s.cantidad_dias, s.fecha_s,
              s.entradas_totales, s.entradas_restantes
       FROM inscripcion i
@@ -48,7 +50,14 @@ export default async function perfilRoutes(app) {
       JOIN disciplinas d  ON d.id_disciplina = a.id_disciplina
       LEFT JOIN horarios h   ON h.id_horario  = i.id_horario
       LEFT JOIN profesores p ON p.id_profesor = h.id_profesor
-      LEFT JOIN suscripciones s ON s.id_inscripto = i.id_inscripto
+      LEFT JOIN LATERAL (${HORARIOS_DE_INSCRIPCION_SQL}) hs ON true
+      -- solo el período vigente (el último): con renovaciones hay varias filas
+      LEFT JOIN LATERAL (
+        SELECT * FROM suscripciones s2
+        WHERE s2.id_inscripto = i.id_inscripto
+        ORDER BY s2.fecha_s DESC, s2.id_suscripcion DESC
+        LIMIT 1
+      ) s ON true
       WHERE i.id_cliente = $1
       ORDER BY d.nombre_d, a.nombre_a
     `,

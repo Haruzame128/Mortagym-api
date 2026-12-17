@@ -1,16 +1,42 @@
 
-import { query, pool } from '../config/database.js'
-import { createWriteStream, mkdirSync } from 'fs'
+import { query } from '../config/database.js'
+import { mkdirSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
-import { pipeline } from 'stream/promises'
-import { randomUUID } from 'crypto'
+import { leerSubida, guardarSubida, borrarSubida, TIPOS_IMAGEN } from '../services/subidas.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const UPLOADS_DIR = join(__dirname, '..', '..', 'uploads', 'servicios')
-const MIMETYPES_IMAGEN = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+const ERROR_IMAGEN = 'La imagen debe ser JPEG, PNG, WEBP o GIF'
+const MAX_TEXTO = 255 // columnas varchar(255)
+const CAMPOS_TEXTO = ['nombre', 'descripcion', 'extra', 'redes']
 
 mkdirSync(UPLOADS_DIR, { recursive: true })
+
+const errorHttp = (statusCode, message) => Object.assign(new Error(message), { statusCode })
+
+// Lee el formulario multipart. La imagen queda en memoria (validada por
+// contenido) y se escribe a disco recién cuando la ruta termina de validar.
+async function leerFormulario(req) {
+  if (!req.isMultipart()) throw errorHttp(400, 'El formulario debe enviarse como multipart/form-data')
+  const campos = {}
+  let imagen = null
+  for await (const part of req.parts()) {
+    if (part.type === 'file') {
+      if (part.fieldname === 'imagen') imagen = await leerSubida(part, TIPOS_IMAGEN, ERROR_IMAGEN)
+      else await part.toBuffer() // se descarta cualquier otro archivo
+    } else if (CAMPOS_TEXTO.includes(part.fieldname) || part.fieldname === 'activo') {
+      campos[part.fieldname] = String(part.value ?? '')
+    }
+  }
+  for (const c of CAMPOS_TEXTO) {
+    if (campos[c] !== undefined && campos[c].length > MAX_TEXTO) {
+      throw errorHttp(400, `El campo ${c} no puede superar ${MAX_TEXTO} caracteres`)
+    }
+  }
+  if (campos.nombre !== undefined) campos.nombre = campos.nombre.trim()
+  return { campos, imagen }
+}
 
 export default async function serviciosRoutes(app) {
 
@@ -40,75 +66,53 @@ export default async function serviciosRoutes(app) {
 
   // POST /api/servicios
   app.post('/', gestionar, async (req, reply) => {
-    const parts = req.parts()
-    let nombre = '', descripcion = '', extra = '', redes = ''
-    let imagen_s = null
+    const { campos, imagen } = await leerFormulario(req)
+    if (!campos.nombre) return reply.code(400).send({ error: 'El nombre es obligatorio' })
 
-    for await (const part of parts) {
-      if (part.type === 'file' && part.fieldname === 'imagen') {
-        if (!MIMETYPES_IMAGEN.includes(part.mimetype)) {
-          return reply.code(400).send({ error: 'La imagen debe ser JPEG, PNG, WEBP o GIF' })
-        }
-        const ext = part.filename.split('.').pop()
-        const filename = `${randomUUID()}.${ext}`
-        await pipeline(part.file, createWriteStream(join(UPLOADS_DIR, filename)))
-        imagen_s = `/uploads/servicios/${filename}`
-      } else {
-        const val = part.value
-        if (part.fieldname === 'nombre')      nombre      = val
-        if (part.fieldname === 'descripcion') descripcion = val
-        if (part.fieldname === 'extra')       extra       = val
-        if (part.fieldname === 'redes')       redes       = val
-      }
+    const guardada = imagen ? await guardarSubida(imagen, UPLOADS_DIR, 'servicios') : null
+    try {
+      const { rows: [s] } = await query(
+        `INSERT INTO servicios (nombre_s, descripcion_s, extra_s, redes_s, imagen_s, activo_s)
+         VALUES ($1, $2, $3, $4, $5, true) RETURNING *`,
+        [campos.nombre, campos.descripcion ?? '', campos.extra || null, campos.redes || null, guardada?.url ?? null]
+      )
+      return reply.code(201).send(s)
+    } catch (e) {
+      await borrarSubida(guardada)
+      throw e
     }
-
-    if (!nombre) return reply.code(400).send({ error: 'El nombre es obligatorio' })
-
-    const { rows: [s] } = await query(
-      `INSERT INTO servicios (nombre_s, descripcion_s, extra_s, redes_s, imagen_s, activo_s)
-       VALUES ($1, $2, $3, $4, $5, true) RETURNING *`,
-      [nombre, descripcion, extra || null, redes || null, imagen_s]
-    )
-    return reply.code(201).send(s)
   })
 
   // PUT /api/servicios/:id
-  app.put('/:id', gestionar, async (req, reply) => {
-    const parts = req.parts()
-    let nombre, descripcion, extra, redes, activo
-    let imagen_s = undefined
+  app.put('/:id', {
+    ...gestionar,
+    schema: { params: { type: 'object', properties: { id: { type: 'integer', minimum: 1 } } } },
+  }, async (req, reply) => {
+    const { campos, imagen } = await leerFormulario(req)
+    if (campos.nombre === '') return reply.code(400).send({ error: 'El nombre no puede quedar vacío' })
+    const activo = campos.activo === undefined ? undefined : campos.activo === 'true'
 
-    for await (const part of parts) {
-      if (part.type === 'file' && part.fieldname === 'imagen') {
-        if (!MIMETYPES_IMAGEN.includes(part.mimetype)) {
-          return reply.code(400).send({ error: 'La imagen debe ser JPEG, PNG, WEBP o GIF' })
-        }
-        const ext = part.filename.split('.').pop()
-        const filename = `${randomUUID()}.${ext}`
-        await pipeline(part.file, createWriteStream(join(UPLOADS_DIR, filename)))
-        imagen_s = `/uploads/servicios/${filename}`
-      } else {
-        const val = part.value
-        if (part.fieldname === 'nombre')      nombre      = val
-        if (part.fieldname === 'descripcion') descripcion = val
-        if (part.fieldname === 'extra')       extra       = val
-        if (part.fieldname === 'redes')       redes       = val
-        if (part.fieldname === 'activo')      activo      = val === 'true'
+    const guardada = imagen ? await guardarSubida(imagen, UPLOADS_DIR, 'servicios') : null
+    try {
+      const { rows: [s] } = await query(
+        `UPDATE servicios SET
+          nombre_s      = COALESCE($1, nombre_s),
+          descripcion_s = COALESCE($2, descripcion_s),
+          extra_s       = COALESCE($3, extra_s),
+          redes_s       = COALESCE($4, redes_s),
+          imagen_s      = COALESCE($5, imagen_s),
+          activo_s      = COALESCE($6, activo_s)
+         WHERE id_servicio = $7 RETURNING *`,
+        [campos.nombre, campos.descripcion, campos.extra, campos.redes, guardada?.url, activo, req.params.id]
+      )
+      if (!s) {
+        await borrarSubida(guardada)
+        return reply.code(404).send({ error: 'Servicio no encontrado' })
       }
+      return s
+    } catch (e) {
+      await borrarSubida(guardada)
+      throw e
     }
-
-    const { rows: [s] } = await query(
-      `UPDATE servicios SET
-        nombre_s      = COALESCE($1, nombre_s),
-        descripcion_s = COALESCE($2, descripcion_s),
-        extra_s       = COALESCE($3, extra_s),
-        redes_s       = COALESCE($4, redes_s),
-        imagen_s      = COALESCE($5, imagen_s),
-        activo_s      = COALESCE($6, activo_s)
-       WHERE id_servicio = $7 RETURNING *`,
-      [nombre, descripcion, extra, redes, imagen_s, activo, req.params.id]
-    )
-    if (!s) return reply.code(404).send({ error: 'Servicio no encontrado' })
-    return s
   })
 }

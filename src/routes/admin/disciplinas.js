@@ -1,15 +1,17 @@
 
 import { query, pool } from '../../config/database.js'
-import { createWriteStream, mkdirSync } from 'fs'
+import { mkdirSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
-import { pipeline } from 'stream/promises'
-import { randomUUID } from 'crypto'
+import { leerSubida, guardarSubida, borrarSubida, TIPOS_IMAGEN } from '../../services/subidas.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const UPLOADS_DIR      = join(__dirname, '..', '..', '..', 'uploads', 'disciplinas')
 const UPLOADS_IMG_DIR  = join(__dirname, '..', '..', '..', 'uploads', 'disciplinas_imagenes')
-const MIMETYPES_IMAGEN = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+const ERROR_IMAGEN = 'La imagen debe ser JPEG, PNG, WEBP o GIF'
+// La imagen se valida por contenido y queda en memoria; se escribe a disco
+// recién cuando la ruta validó el resto (así no quedan archivos huérfanos).
+const leerImagen = (part) => leerSubida(part, TIPOS_IMAGEN, ERROR_IMAGEN)
 
 mkdirSync(UPLOADS_DIR,     { recursive: true })
 mkdirSync(UPLOADS_IMG_DIR, { recursive: true })
@@ -125,18 +127,13 @@ export default async function disciplinasRoutes(app) {
   app.post('/', gestionar, async (req, reply) => {
     const parts = req.parts()
     let nombre = '', descripcion = '', precios = {}
-    let imagen_d = null
+    let imagen = null
     let preciosInvalidos = false
 
     for await (const part of parts) {
-      if (part.type === 'file' && part.fieldname === 'imagen') {
-        if (!MIMETYPES_IMAGEN.includes(part.mimetype)) {
-          return reply.code(400).send({ error: 'La imagen debe ser JPEG, PNG, WEBP o GIF' })
-        }
-        const ext = part.filename.split('.').pop()
-        const filename = `${randomUUID()}.${ext}`
-        await pipeline(part.file, createWriteStream(join(UPLOADS_DIR, filename)))
-        imagen_d = `/uploads/disciplinas/${filename}`
+      if (part.type === 'file') {
+        if (part.fieldname === 'imagen') imagen = await leerImagen(part)
+        else await part.toBuffer()
       } else {
         const val = part.value
         if (part.fieldname === 'nombre')      nombre      = val
@@ -150,6 +147,8 @@ export default async function disciplinasRoutes(app) {
     if (!nombre) return reply.code(400).send({ error: 'El nombre es obligatorio' })
     if (preciosInvalidos) return reply.code(400).send({ error: 'precios debe ser un JSON válido' })
 
+    const guardada = imagen ? await guardarSubida(imagen, UPLOADS_DIR, 'disciplinas') : null
+    const imagen_d = guardada?.url ?? null
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
@@ -179,6 +178,7 @@ export default async function disciplinasRoutes(app) {
       return reply.code(201).send({ id_disciplina: disc.id_disciplina, nombre, imagen_d })
     } catch (e) {
       await client.query('ROLLBACK')
+      await borrarSubida(guardada)
       throw e
     } finally {
       client.release()
@@ -246,18 +246,13 @@ export default async function disciplinasRoutes(app) {
   app.put('/:id', gestionar, async (req, reply) => {
     const parts = req.parts()
     let nombre, descripcion, activo, precios
-    let imagen_d = undefined
+    let imagen = null
     let preciosInvalidos = false
 
     for await (const part of parts) {
-      if (part.type === 'file' && part.fieldname === 'imagen') {
-        if (!MIMETYPES_IMAGEN.includes(part.mimetype)) {
-          return reply.code(400).send({ error: 'La imagen debe ser JPEG, PNG, WEBP o GIF' })
-        }
-        const ext = part.filename.split('.').pop()
-        const filename = `${randomUUID()}.${ext}`
-        await pipeline(part.file, createWriteStream(join(UPLOADS_DIR, filename)))
-        imagen_d = `/uploads/disciplinas/${filename}`
+      if (part.type === 'file') {
+        if (part.fieldname === 'imagen') imagen = await leerImagen(part)
+        else await part.toBuffer()
       } else {
         const val = part.value
         if (part.fieldname === 'nombre')      nombre      = val
@@ -271,6 +266,8 @@ export default async function disciplinasRoutes(app) {
 
     if (preciosInvalidos) return reply.code(400).send({ error: 'precios debe ser un JSON válido' })
 
+    const guardada = imagen ? await guardarSubida(imagen, UPLOADS_DIR, 'disciplinas') : null
+    const imagen_d = guardada?.url
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
@@ -286,6 +283,7 @@ export default async function disciplinasRoutes(app) {
       )
       if (!disc) {
         await client.query('ROLLBACK')
+        await borrarSubida(guardada)
         return reply.code(404).send({ error: 'Disciplina no encontrada' })
       }
 
@@ -297,6 +295,7 @@ export default async function disciplinasRoutes(app) {
       return { message: 'Disciplina actualizada' }
     } catch (e) {
       await client.query('ROLLBACK')
+      await borrarSubida(guardada)
       throw e
     } finally {
       client.release()
@@ -314,20 +313,18 @@ export default async function disciplinasRoutes(app) {
   })
 
   // ── POST /api/admin/disciplinas/:id/imagenes ─────────────────────
-  app.post('/:id/imagenes', gestionar, async (req, reply) => {
+  app.post('/:id/imagenes', {
+    ...gestionar,
+    schema: { params: { type: 'object', properties: { id: { type: 'integer', minimum: 1 } } } },
+  }, async (req, reply) => {
     const parts = req.parts()
     let orden = 0
     let imagen = null
 
     for await (const part of parts) {
-      if (part.type === 'file' && part.fieldname === 'imagen') {
-        if (!MIMETYPES_IMAGEN.includes(part.mimetype)) {
-          return reply.code(400).send({ error: 'La imagen debe ser JPEG, PNG, WEBP o GIF' })
-        }
-        const ext = part.filename.split('.').pop()
-        const filename = `${randomUUID()}.${ext}`
-        await pipeline(part.file, createWriteStream(join(UPLOADS_IMG_DIR, filename)))
-        imagen = `/uploads/disciplinas_imagenes/${filename}`
+      if (part.type === 'file') {
+        if (part.fieldname === 'imagen') imagen = await leerImagen(part)
+        else await part.toBuffer()
       } else {
         if (part.fieldname === 'orden') orden = parseInt(part.value) || 0
       }
@@ -335,12 +332,23 @@ export default async function disciplinasRoutes(app) {
 
     if (!imagen) return reply.code(400).send({ error: 'Imagen requerida' })
 
-    const { rows: [img] } = await query(
-      `INSERT INTO disciplinas_imagenes (id_disciplina, imagen, orden)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [req.params.id, imagen, orden]
+    const { rows: [existe] } = await query(
+      `SELECT 1 FROM disciplinas WHERE id_disciplina = $1`, [req.params.id]
     )
-    return reply.code(201).send(img)
+    if (!existe) return reply.code(404).send({ error: 'Disciplina no encontrada' })
+
+    const guardada = await guardarSubida(imagen, UPLOADS_IMG_DIR, 'disciplinas_imagenes')
+    try {
+      const { rows: [img] } = await query(
+        `INSERT INTO disciplinas_imagenes (id_disciplina, imagen, orden)
+         VALUES ($1, $2, $3) RETURNING *`,
+        [req.params.id, guardada.url, orden]
+      )
+      return reply.code(201).send(img)
+    } catch (e) {
+      await borrarSubida(guardada)
+      throw e
+    }
   })
 
   // ── DELETE /api/admin/disciplinas/:id/imagenes/:imgId ────────────

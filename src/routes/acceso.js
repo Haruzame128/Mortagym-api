@@ -1,18 +1,18 @@
-import { query } from '../config/database.js'
-
+import { query, pool } from '../config/database.js'
 // Lo llama el agente local de huellas (huella-agent-electron) después de
 // identificar la huella y resolverla a un DNI — no hay ningún usuario
 // logueado en la puerta, así que en vez de JWT se protege con la misma
-// clave compartida que protege /api/clientes/exportar-huellas. Si no se
-// configuró ninguna clave, no se exige (para no romper el desarrollo local).
-const verificarClaveAgente = (req, reply, done) => {
-  const clave = process.env.AGENT_API_KEY
-  if (!clave) return done()
-  if (req.headers['x-agent-key'] !== clave) {
-    return reply.code(401).send({ error: 'Clave de agente inválida' })
-  }
-  done()
-}
+// clave compartida que protege /api/clientes/exportar-huellas.
+import { verificarClaveAgente } from '../hooks/claveAgente.js'
+
+// Reingreso: si el mismo cliente tuvo una entrada COBRADA hace menos de estos
+// segundos, el nuevo escaneo abre el molinete igual (a veces se quedan
+// afuera) pero NO descuenta otra entrada. La ventana se cuenta desde la
+// entrada cobrada, así que los reingresos no la van estirando.
+const REINGRESO_SEG = Number(process.env.ACCESO_REINGRESO_SEG ?? 300)
+
+// Espacio de nombres de los locks de Postgres (pg_advisory_xact_lock(ns, id))
+const LOCK_ACCESO_CLIENTE = 1001
 
 export default async function accesoRoutes(app) {
 
@@ -34,139 +34,185 @@ export default async function accesoRoutes(app) {
       }
     }
   }, async (req, reply) => {
-    const { dni } = req.body
+    const dniTexto = String(req.body.dni).trim()
+    // dni_u es int4: algo que no sea un número válido no puede existir
+    if (!/^\d{1,10}$/.test(dniTexto) || Number(dniTexto) > 2147483647) {
+      return reply.code(400).send({ error: 'DNI inválido' })
+    }
+    const dni = Number(dniTexto)
     // Con qué se identificó esta vez — hoy siempre 'huella' (el ingreso por
     // PIN todavía requiere integrar el teclado del molinete), pero el campo
     // ya se acepta y se registra para cuando esté esa parte.
     const metodo = req.body.metodo === 'pin' ? 'pin' : 'huella'
 
-    const registrar = (resultado, id_cliente = null, id_suscripcion = null) =>
-      query(`
-        INSERT INTO asistencia_cliente (id_cliente, dni_ingresado, id_suscripcion, permitido, motivo, mensaje, metodo)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
-      `, [id_cliente, String(dni), id_suscripcion, resultado.permitido, resultado.motivo, resultado.mensaje, metodo])
+    const db = await pool.connect()
+    try {
+      await db.query('BEGIN')
 
-    // 1 — Buscar usuario + cliente
-    const { rows: [cliente] } = await query(`
-      SELECT c.id_cliente, c.nomap_c, c.activo_c, c.venc_ficha_medica,
-             u.dni_u, u.activo_u
-      FROM clientes c
-      JOIN usuarios u ON u.id_usuario = c.id_usuario
-      WHERE u.dni_u = $1
-    `, [String(dni)])
+      const registrar = (resultado, id_cliente = null, id_suscripcion = null) =>
+        db.query(`
+          INSERT INTO asistencia_cliente (id_cliente, dni_ingresado, id_suscripcion, permitido, motivo, mensaje, metodo)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `, [id_cliente, dni, id_suscripcion, resultado.permitido, resultado.motivo, resultado.mensaje, metodo])
 
-    if (!cliente) {
-      const resultado = {
-        permitido: false,
-        motivo: 'no_encontrado',
-        mensaje: 'El cliente no existe en el sistema',
-        cliente: null,
+      const responder = async (resultado, id_cliente, id_suscripcion) => {
+        await registrar(resultado, id_cliente, id_suscripcion)
+        await db.query('COMMIT')
+        return reply.send(resultado)
       }
-      await registrar(resultado)
-      return reply.send(resultado)
-    }
 
-    if (!cliente.activo_u || !cliente.activo_c) {
-      const resultado = {
-        permitido: false,
-        motivo: 'inactivo',
-        mensaje: 'La cuenta del cliente está desactivada',
-        cliente: { nombre: cliente.nomap_c, dni: cliente.dni_u },
+      // 1 — Buscar usuario + cliente
+      const { rows: [cliente] } = await db.query(`
+        SELECT c.id_cliente, c.nomap_c, c.activo_c, c.venc_ficha_medica,
+               u.dni_u, u.activo_u
+        FROM clientes c
+        JOIN usuarios u ON u.id_usuario = c.id_usuario
+        WHERE u.dni_u = $1
+      `, [dni])
+
+      if (!cliente) {
+        return responder({
+          permitido: false,
+          motivo: 'no_encontrado',
+          mensaje: 'El cliente no existe en el sistema',
+          cliente: null,
+        })
       }
-      await registrar(resultado, cliente.id_cliente)
-      return reply.send(resultado)
-    }
 
-    // 2 — Buscar suscripciones activas
-    // Una suscripción es válida si:
-    //   pago_s = true
-    //   entradas_restantes > 0
-    //   fecha_s está dentro del mes y año actuales
-    const { rows: suscripciones } = await query(`
-      SELECT s.id_suscripcion, s.pago_s, s.entradas_restantes, s.entradas_totales,
-             s.fecha_s, s.cantidad_dias,
-             a.nombre_a, d.nombre_d
-      FROM suscripciones s
-      JOIN inscripcion i    ON i.id_inscripto   = s.id_inscripto
-      JOIN actividades a    ON a.id_actividad   = i.id_actividad
-      JOIN disciplinas d    ON d.id_disciplina  = a.id_disciplina
-      WHERE i.id_cliente = $1
-        AND s.pago_s = true
-        AND s.entradas_restantes > 0
-        AND EXTRACT(MONTH FROM s.fecha_s) = EXTRACT(MONTH FROM CURRENT_DATE)
-        AND EXTRACT(YEAR  FROM s.fecha_s) = EXTRACT(YEAR  FROM CURRENT_DATE)
-      ORDER BY s.fecha_s DESC
-    `, [cliente.id_cliente])
+      // Un escaneo por cliente a la vez: dos lecturas simultáneas de la misma
+      // huella no pueden descontar dos entradas ni pasar las dos con 1 entrada.
+      await db.query('SELECT pg_advisory_xact_lock($1, $2)', [LOCK_ACCESO_CLIENTE, Number(cliente.id_cliente)])
 
-    if (suscripciones.length === 0) {
-      // Buscar si tiene suscripciones pero sin entradas / sin pago para dar motivo específico
-      const { rows: [cualquiera] } = await query(`
-        SELECT s.pago_s, s.entradas_restantes, s.fecha_s
-        FROM suscripciones s
-        JOIN inscripcion i ON i.id_inscripto = s.id_inscripto
-        WHERE i.id_cliente = $1
-        ORDER BY s.fecha_s DESC
-        LIMIT 1
-      `, [cliente.id_cliente])
+      const datosCliente = { nombre: cliente.nomap_c, dni: cliente.dni_u }
 
-      let motivo = 'sin_suscripcion'
-      let mensaje = 'No tiene ninguna suscripción registrada'
+      if (!cliente.activo_u || !cliente.activo_c) {
+        return responder({
+          permitido: false,
+          motivo: 'inactivo',
+          mensaje: 'La cuenta del cliente está desactivada',
+          cliente: datosCliente,
+        }, cliente.id_cliente)
+      }
 
-      if (cualquiera) {
-        const mismoMes =
-          new Date(cualquiera.fecha_s).getMonth() === new Date().getMonth() &&
-          new Date(cualquiera.fecha_s).getFullYear() === new Date().getFullYear()
-
-        if (!mismoMes) {
-          motivo = 'vencida'
-          mensaje = 'La suscripción del mes anterior no fue renovada'
-        } else if (!cualquiera.pago_s) {
-          motivo = 'sin_pago'
-          mensaje = 'La suscripción no está paga'
-        } else if (cualquiera.entradas_restantes <= 0) {
-          motivo = 'sin_entradas'
-          mensaje = 'No le quedan entradas disponibles este mes'
+      // Apto médico vencido -> no entra (sin fecha cargada no se bloquea)
+      if (cliente.venc_ficha_medica) {
+        const { rows: [{ vencido }] } = await db.query(
+          `SELECT $1::date < CURRENT_DATE AS vencido`, [cliente.venc_ficha_medica])
+        if (vencido) {
+          return responder({
+            permitido: false,
+            motivo: 'apto_vencido',
+            mensaje: 'El apto médico está vencido',
+            cliente: datosCliente,
+          }, cliente.id_cliente)
         }
       }
 
-      const resultado = {
-        permitido: false,
-        motivo,
-        mensaje,
-        cliente: { nombre: cliente.nomap_c, dni: cliente.dni_u },
+      // Reingreso: entrada cobrada hace poco -> abre sin descontar de nuevo
+      if (REINGRESO_SEG > 0) {
+        const { rows: [reciente] } = await db.query(`
+          SELECT id_suscripcion FROM asistencia_cliente
+          WHERE id_cliente = $1 AND permitido = true AND motivo IN ('ok', 'manual')
+            AND fecha_hora > now() - ($2 || ' seconds')::interval
+          ORDER BY fecha_hora DESC
+          LIMIT 1
+        `, [cliente.id_cliente, String(REINGRESO_SEG)])
+        if (reciente) {
+          return responder({
+            permitido: true,
+            motivo: 'reingreso',
+            mensaje: 'Reingreso: ya había entrado hace instantes, no se descontó otra entrada',
+            cliente: datosCliente,
+          }, cliente.id_cliente, reciente.id_suscripcion)
+        }
       }
-      await registrar(resultado, cliente.id_cliente)
-      return reply.send(resultado)
-    }
 
-    // 3 — Acceso permitido: descontar 1 entrada de la primer suscripción válida
-    const suscActiva = suscripciones[0]
-    await query(`
-      UPDATE suscripciones
-      SET entradas_restantes = entradas_restantes - 1
-      WHERE id_suscripcion = $1
-    `, [suscActiva.id_suscripcion])
+      // 2 — Suscripción válida: paga, con entradas y del mes y año actuales.
+      // Se descuenta en el mismo UPDATE (atómico): solo si todavía quedan.
+      const { rows: [suscActiva] } = await db.query(`
+        UPDATE suscripciones s
+        SET entradas_restantes = s.entradas_restantes - 1
+        WHERE s.id_suscripcion = (
+          SELECT s2.id_suscripcion
+          FROM suscripciones s2
+          JOIN inscripcion i ON i.id_inscripto = s2.id_inscripto
+          WHERE i.id_cliente = $1
+            AND s2.pago_s = true
+            AND s2.entradas_restantes > 0
+            AND date_trunc('month', s2.fecha_s) = date_trunc('month', CURRENT_DATE)
+          ORDER BY s2.fecha_s DESC, s2.id_suscripcion DESC
+          LIMIT 1
+        )
+        AND s.entradas_restantes > 0
+        RETURNING s.id_suscripcion, s.entradas_restantes, s.entradas_totales
+      `, [cliente.id_cliente])
 
-    const resultado = {
-      permitido: true,
-      motivo: 'ok',
-      mensaje: 'Acceso autorizado',
-      cliente: {
-        nombre:       cliente.nomap_c,
-        dni:          cliente.dni_u,
-        actividades:  suscripciones.map(s => s.nombre_d + ' — ' + s.nombre_a),
-        entradas_restantes: suscActiva.entradas_restantes - 1, // post-descuento
-        entradas_totales:   suscActiva.entradas_totales,
-      },
+      if (!suscActiva) {
+        // Buscar la última suscripción para dar el motivo específico
+        const { rows: [cualquiera] } = await db.query(`
+          SELECT s.pago_s, s.entradas_restantes,
+                 date_trunc('month', s.fecha_s) = date_trunc('month', CURRENT_DATE) AS mismo_mes
+          FROM suscripciones s
+          JOIN inscripcion i ON i.id_inscripto = s.id_inscripto
+          WHERE i.id_cliente = $1
+          ORDER BY s.fecha_s DESC, s.id_suscripcion DESC
+          LIMIT 1
+        `, [cliente.id_cliente])
+
+        let motivo = 'sin_suscripcion'
+        let mensaje = 'No tiene ninguna suscripción registrada'
+        if (cualquiera) {
+          if (!cualquiera.mismo_mes) {
+            motivo = 'vencida'
+            mensaje = 'La suscripción del mes anterior no fue renovada'
+          } else if (!cualquiera.pago_s) {
+            motivo = 'sin_pago'
+            mensaje = 'La suscripción no está paga'
+          } else if (Number(cualquiera.entradas_restantes) <= 0) {
+            motivo = 'sin_entradas'
+            mensaje = 'No le quedan entradas disponibles este mes'
+          }
+        }
+        return responder({ permitido: false, motivo, mensaje, cliente: datosCliente }, cliente.id_cliente)
+      }
+
+      // 3 — Acceso permitido
+      const { rows: actividades } = await db.query(`
+        SELECT d.nombre_d || ' — ' || a.nombre_a AS actividad
+        FROM suscripciones s
+        JOIN inscripcion i ON i.id_inscripto  = s.id_inscripto
+        JOIN actividades a ON a.id_actividad  = i.id_actividad
+        JOIN disciplinas d ON d.id_disciplina = a.id_disciplina
+        WHERE i.id_cliente = $1 AND s.pago_s = true AND s.entradas_restantes > 0
+          AND date_trunc('month', s.fecha_s) = date_trunc('month', CURRENT_DATE)
+           OR s.id_suscripcion = $2
+        ORDER BY s.fecha_s DESC
+      `, [cliente.id_cliente, suscActiva.id_suscripcion])
+
+      return responder({
+        permitido: true,
+        motivo: 'ok',
+        mensaje: 'Acceso autorizado',
+        cliente: {
+          ...datosCliente,
+          actividades: [...new Set(actividades.map(a => a.actividad))],
+          entradas_restantes: Number(suscActiva.entradas_restantes), // post-descuento
+          entradas_totales:   Number(suscActiva.entradas_totales),
+        },
+      }, cliente.id_cliente, suscActiva.id_suscripcion)
+    } catch (e) {
+      await db.query('ROLLBACK').catch(() => {})
+      throw e
+    } finally {
+      db.release()
     }
-    await registrar(resultado, cliente.id_cliente, suscActiva.id_suscripcion)
-    return reply.send(resultado)
   })
 
 
   // GET /api/acceso/historial/:id_cliente — últimos ingresos de un cliente
   app.get('/historial/:id_cliente', {
     preHandler: [app.authenticate, app.authorize('Administrador', 'Recepcion')],
+    schema: { params: { type: 'object', properties: { id_cliente: { type: 'integer', minimum: 1 } } } },
   }, async (req) => {
     const { rows } = await query(`
       SELECT id_asistencia, fecha_hora, permitido, motivo, mensaje, metodo
@@ -179,8 +225,9 @@ export default async function accesoRoutes(app) {
   })
 
 
-  // POST /api/acceso/registrar-entrada  (sin descuento — para registrar sin validar)
-  // Útil para recepción manual, si en el futuro se necesita
+  // POST /api/acceso/registrar-entrada — ingreso cargado a mano por recepción
+  // (ej. no le toma la huella). Descuenta 1 entrada sin bajar de 0 y queda
+  // registrado en asistencia_cliente (motivo 'manual') para poder auditarlo.
   app.post('/registrar-entrada', {
     preHandler: [app.authenticate, app.authorize('Administrador', 'Recepcion')],
     schema: {
@@ -188,7 +235,7 @@ export default async function accesoRoutes(app) {
         type: 'object',
         required: ['id_suscripcion'],
         properties: {
-          id_suscripcion: { type: 'integer' },
+          id_suscripcion: { type: 'integer', minimum: 1 },
         }
       }
     }
@@ -196,11 +243,22 @@ export default async function accesoRoutes(app) {
     const { id_suscripcion } = req.body
 
     const { rows: [updated] } = await query(`
-      UPDATE suscripciones
-      SET entradas_restantes = GREATEST(entradas_restantes - 1, 0)
-      WHERE id_suscripcion = $1
-      RETURNING id_suscripcion, entradas_restantes
-    `, [id_suscripcion])
+      WITH upd AS (
+        UPDATE suscripciones
+        SET entradas_restantes = GREATEST(entradas_restantes - 1, 0)
+        WHERE id_suscripcion = $1
+        RETURNING id_suscripcion, entradas_restantes, id_inscripto
+      ), aud AS (
+        INSERT INTO asistencia_cliente (id_cliente, dni_ingresado, id_suscripcion, permitido, motivo, mensaje, metodo)
+        SELECT c.id_cliente, u.dni_u, upd.id_suscripcion, true, 'manual',
+               'Ingreso registrado a mano por el usuario ' || $2::text, 'huella'
+        FROM upd
+        JOIN inscripcion i ON i.id_inscripto = upd.id_inscripto
+        JOIN clientes c    ON c.id_cliente   = i.id_cliente
+        JOIN usuarios u    ON u.id_usuario   = c.id_usuario
+      )
+      SELECT id_suscripcion, entradas_restantes FROM upd
+    `, [id_suscripcion, String(req.user.id)])
 
     if (!updated) return reply.code(404).send({ error: 'Suscripción no encontrada' })
     return updated

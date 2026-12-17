@@ -46,3 +46,4 @@ desktop.ini
 # Misc
 .secret
 .cache/
+test/.pgdata*

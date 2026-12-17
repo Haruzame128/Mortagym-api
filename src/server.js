@@ -20,14 +20,23 @@ import medicoRoutes from './routes/medico.js'
 import nutricionRoutes from './routes/nutricion.js'
 import initSueldos from '../scripts/init_sueldos.js'
 import profesorRoutes from './routes/profesor.js'
+import publicoRoutes from './routes/publico.js'
 import { iniciarJobContratosVencidos } from './jobs/contratosVencidos.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const app = Fastify({ logger: true })
 
-// CORS
+// CORS — solo los orígenes de CORS_ORIGIN (separados por coma). Antes era
+// origin:true, que acepta cualquier sitio web con credenciales. Si la
+// variable falta, solo se permite el front de desarrollo local.
+const origenesPermitidos = (process.env.CORS_ORIGIN || 'http://localhost:5173')
+  .split(',').map((o) => o.trim().replace(/\/$/, '')).filter(Boolean)
 await app.register(cors, {
-  origin: true,
+  origin: (origin, cb) => {
+    // sin Origin = no es un navegador (molinete, curl, apps): CORS no aplica
+    if (!origin || origenesPermitidos.includes(origin)) return cb(null, true)
+    cb(null, false)
+  },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'x-agent-key'],
   credentials: true,
@@ -93,6 +102,7 @@ app.register(perfilRoutes, { prefix: '/api/perfil' })
 app.register(profesorRoutes, { prefix: '/api/profesor' })
 app.register(medicoRoutes, { prefix: '/api/medico' })
 app.register(nutricionRoutes, { prefix: '/api/nutricion' })
+app.register(publicoRoutes, { prefix: '/api/publico' }) // sin login: inscripción por link
 
 // Health check
 app.get('/health', () => ({ status: 'ok', app: 'MortaGym API' }))

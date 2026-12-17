@@ -1,5 +1,6 @@
 import { query, pool } from "../../config/database.js";
 import { invalidarCachePermisos } from "../../services/permisos.js";
+import { ROL_ADMIN, PERMISOS_INTOCABLES_ADMIN, esAdmin, permisosQueNoTiene, paramsId } from "../../services/privilegios.js";
 
 export default async function rolesRoutes(app) {
   // La gestión de roles/permisos vive detrás del mismo permiso que la
@@ -53,6 +54,10 @@ export default async function rolesRoutes(app) {
     },
     async (req, reply) => {
       const { nombre_rol, descripcion, permisos } = req.body;
+      const ajenos = await permisosQueNoTiene(req, permisos);
+      if (ajenos.length) {
+        return reply.code(403).send({ error: `No podés dar permisos que no tenés: ${ajenos.join(", ")}` });
+      }
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -81,6 +86,7 @@ export default async function rolesRoutes(app) {
     {
       ...gestionar,
       schema: {
+        params: paramsId,
         body: {
           type: "object",
           properties: {
@@ -93,6 +99,34 @@ export default async function rolesRoutes(app) {
     },
     async (req, reply) => {
       const { nombre_rol, descripcion, permisos } = req.body;
+
+      const { rows: [actual] } = await query(`SELECT nombre_rol, es_sistema FROM roles WHERE id_rol = $1`, [req.params.id]);
+      if (!actual) return reply.code(404).send({ error: "Rol no encontrado" });
+
+      if (!esAdmin(req)) {
+        if (actual.nombre_rol === req.user.rol) {
+          return reply.code(403).send({ error: "No podés modificar tu propio rol" });
+        }
+        if (actual.es_sistema) {
+          return reply.code(403).send({ error: "Solo un Administrador puede modificar los roles de sistema" });
+        }
+        const ajenos = await permisosQueNoTiene(req, permisos);
+        if (ajenos.length) {
+          return reply.code(403).send({ error: `No podés dar permisos que no tenés: ${ajenos.join(", ")}` });
+        }
+      }
+      // Los roles de sistema se usan por nombre en el código: renombrarlos
+      // deja a todos sus usuarios sin acceso.
+      if (actual.es_sistema && nombre_rol && nombre_rol !== actual.nombre_rol) {
+        return reply.code(409).send({ error: "Los roles de sistema no se pueden renombrar" });
+      }
+      if (actual.nombre_rol === ROL_ADMIN && permisos !== undefined) {
+        const faltan = PERMISOS_INTOCABLES_ADMIN.filter((p) => !permisos.includes(p));
+        if (faltan.length) {
+          return reply.code(409).send({ error: `El rol Administrador no puede perder: ${faltan.join(", ")}` });
+        }
+      }
+
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -122,10 +156,13 @@ export default async function rolesRoutes(app) {
   );
 
   // DELETE /api/admin/roles/:id — solo roles custom y sin usuarios asignados
-  app.delete("/:id", gestionar, async (req, reply) => {
+  app.delete("/:id", { ...gestionar, schema: { params: paramsId } }, async (req, reply) => {
     const { rows: [rol] } = await query(`SELECT nombre_rol, es_sistema FROM roles WHERE id_rol = $1`, [req.params.id]);
     if (!rol) return reply.code(404).send({ error: "Rol no encontrado" });
     if (rol.es_sistema) return reply.code(409).send({ error: "Los roles de sistema no se pueden eliminar" });
+    if (!esAdmin(req) && rol.nombre_rol === req.user.rol) {
+      return reply.code(403).send({ error: "No podés eliminar tu propio rol" });
+    }
 
     const { rows: [{ count }] } = await query(`SELECT COUNT(*) FROM usuarios WHERE rol_u = $1`, [rol.nombre_rol]);
     if (Number(count) > 0) {

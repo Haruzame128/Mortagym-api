@@ -1,5 +1,6 @@
 import bcrypt from "bcrypt";
 import { query } from "../../config/database.js";
+import { ROL_ADMIN, esAdmin, paramsId } from "../../services/privilegios.js";
 
 // Estos dos roles tienen su propia alta (crea también la fila en clientes/
 // profesores). Crear un usuario "interno" con alguno de estos roles dejaría
@@ -16,6 +17,18 @@ export default async function usuariosRoutes(app) {
       [nombre_rol],
     );
     return !!rol;
+  };
+
+  // Solo un Administrador puede tocar la cuenta de otro Administrador
+  // (rol, estado, nombre, contraseña). Devuelve true si cortó con 403/404.
+  const bloqueaSobreAdmin = async (req, reply) => {
+    const { rows: [objetivo] } = await query(`SELECT rol_u FROM usuarios WHERE id_usuario = $1`, [req.params.id]);
+    if (!objetivo) { reply.code(404).send({ error: "Usuario no encontrado" }); return true; }
+    if (objetivo.rol_u === ROL_ADMIN && !esAdmin(req)) {
+      reply.code(403).send({ error: "Solo un Administrador puede modificar la cuenta de otro Administrador" });
+      return true;
+    }
+    return false;
   };
 
   // GET /api/admin/usuarios?rol=Editor&activo=true&buscar=texto
@@ -46,7 +59,7 @@ export default async function usuariosRoutes(app) {
   });
 
   // GET /api/admin/usuarios/:id
-  app.get("/:id", ver, async (req, reply) => {
+  app.get("/:id", { ...ver, schema: { params: paramsId } }, async (req, reply) => {
     const { rows: [usuario] } = await query(`SELECT * FROM v_usuarios_admin WHERE id_usuario = $1`, [req.params.id]);
     if (!usuario) return reply.code(404).send({ error: "Usuario no encontrado" });
     return { ...usuario, cantidad_permisos: Number(usuario.cantidad_permisos) };
@@ -62,10 +75,10 @@ export default async function usuariosRoutes(app) {
           type: "object",
           required: ["dni", "nombre", "rol"],
           properties: {
-            dni:        { type: "integer" },
-            nombre:     { type: "string", minLength: 2 },
-            rol:        { type: "string" },
-            contrasena: { type: "string", minLength: 4 },
+            dni:        { type: "integer", minimum: 1, maximum: 2147483647 },
+            nombre:     { type: "string", minLength: 2, maxLength: 255 },
+            rol:        { type: "string", maxLength: 30 },
+            contrasena: { type: "string", minLength: 4, maxLength: 200 },
           },
         },
       },
@@ -80,6 +93,9 @@ export default async function usuariosRoutes(app) {
       }
       if (!(await rolValido(rol))) {
         return reply.code(400).send({ error: `El rol ${rol} no existe o está inactivo` });
+      }
+      if (rol === ROL_ADMIN && !esAdmin(req)) {
+        return reply.code(403).send({ error: "Solo un Administrador puede crear Administradores" });
       }
 
       const hash = await bcrypt.hash(contrasena || String(dni), 10);
@@ -105,10 +121,12 @@ export default async function usuariosRoutes(app) {
     {
       ...gestionar,
       schema: {
-        body: { type: "object", required: ["nombre"], properties: { nombre: { type: "string", minLength: 2 } } },
+        params: paramsId,
+        body: { type: "object", required: ["nombre"], properties: { nombre: { type: "string", minLength: 2, maxLength: 255 } } },
       },
     },
     async (req, reply) => {
+      if (await bloqueaSobreAdmin(req, reply)) return reply;
       const { rows: [usuario] } = await query(
         `UPDATE usuarios SET nombre_u = $1 WHERE id_usuario = $2
          RETURNING id_usuario, dni_u, rol_u, nombre_u, activo_u`,
@@ -124,7 +142,7 @@ export default async function usuariosRoutes(app) {
     "/:id/rol",
     {
       ...gestionar,
-      schema: { body: { type: "object", required: ["rol"], properties: { rol: { type: "string" } } } },
+      schema: { params: paramsId, body: { type: "object", required: ["rol"], properties: { rol: { type: "string", maxLength: 30 } } } },
     },
     async (req, reply) => {
       if (Number(req.params.id) === Number(req.user.id)) {
@@ -134,6 +152,10 @@ export default async function usuariosRoutes(app) {
       if (!(await rolValido(rol))) {
         return reply.code(400).send({ error: `El rol ${rol} no existe o está inactivo` });
       }
+      if (rol === ROL_ADMIN && !esAdmin(req)) {
+        return reply.code(403).send({ error: "Solo un Administrador puede asignar el rol Administrador" });
+      }
+      if (await bloqueaSobreAdmin(req, reply)) return reply;
       try {
         const { rows: [usuario] } = await query(
           `UPDATE usuarios SET rol_u = $1 WHERE id_usuario = $2
@@ -155,12 +177,13 @@ export default async function usuariosRoutes(app) {
     "/:id/estado",
     {
       ...gestionar,
-      schema: { body: { type: "object", required: ["activo"], properties: { activo: { type: "boolean" } } } },
+      schema: { params: paramsId, body: { type: "object", required: ["activo"], properties: { activo: { type: "boolean" } } } },
     },
     async (req, reply) => {
       if (Number(req.params.id) === Number(req.user.id)) {
         return reply.code(400).send({ error: "No podés desactivarte a vos mismo" });
       }
+      if (await bloqueaSobreAdmin(req, reply)) return reply;
       try {
         const { rows: [usuario] } = await query(
           `UPDATE usuarios SET activo_u = $1 WHERE id_usuario = $2
@@ -182,10 +205,12 @@ export default async function usuariosRoutes(app) {
     {
       ...gestionar,
       schema: {
-        body: { type: "object", properties: { contrasena: { type: "string", minLength: 4 } } },
+        params: paramsId,
+        body: { type: "object", properties: { contrasena: { type: "string", minLength: 4, maxLength: 200 } } },
       },
     },
     async (req, reply) => {
+      if (await bloqueaSobreAdmin(req, reply)) return reply;
       const { rows: [usuario] } = await query(`SELECT dni_u FROM usuarios WHERE id_usuario = $1`, [req.params.id]);
       if (!usuario) return reply.code(404).send({ error: "Usuario no encontrado" });
 

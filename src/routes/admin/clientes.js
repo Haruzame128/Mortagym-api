@@ -1,54 +1,10 @@
-import bcrypt from 'bcrypt'
 import { query, pool } from '../../config/database.js'
+import { crearClienteBase, fichaMedicaSchema } from '../../services/altaCliente.js'
+import { HORARIOS_DE_INSCRIPCION_SQL } from '../../services/inscripcionHorarios.js'
 
 export default async function clientesRoutes(app) {
 
   const admin = { preHandler: [app.authenticate, app.authorize('Administrador', 'Recepcion')] }
-
-  // Schema de ficha_medica compartido entre POST / (alta) y PUT /:id/ficha-medica
-  // (upsert) — evita que un body vacío/mal tipado explote al leer f.altura, etc.
-  const fichaMedicaSchema = {
-    type: 'object',
-    properties: {
-      altura: { type: ['number', 'null'] },
-      peso: { type: ['number', 'null'] },
-      grupoSanguineo: { type: ['string', 'null'] },
-      patologiaColumna: { type: 'boolean' },
-      patologiaColumnaDetalle: { type: ['string', 'null'] },
-      otrasPatologias: { type: 'boolean' },
-      otrasPatologiasDetalle: { type: ['string', 'null'] },
-      enfermedadCardiaca: { type: 'boolean' },
-      enfermedadCardiacaDetalle: { type: ['string', 'null'] },
-      lesiones: { type: 'boolean' },
-      lesionesDetalle: { type: ['string', 'null'] },
-      practicaDeportes: { type: 'boolean' },
-      practicaDeportesDetalle: { type: ['string', 'null'] },
-      mareos: { type: 'boolean' },
-      mareosDetalle: { type: ['string', 'null'] },
-      dolorCabeza: { type: 'boolean' },
-      dolorCabezaDetalle: { type: ['string', 'null'] },
-      desmayos: { type: 'boolean' },
-      desmayosDetalle: { type: ['string', 'null'] },
-      hemorragiasNasales: { type: 'boolean' },
-      hemorragiasNasalesDetalle: { type: ['string', 'null'] },
-      doloresArticulaciones: { type: 'boolean' },
-      doloresArticulacionesDetalle: { type: ['string', 'null'] },
-      piePlano: { type: 'boolean' },
-      piePlanoDetalle: { type: ['string', 'null'] },
-      problemasRodillaTobillo: { type: 'boolean' },
-      problemasRodillaTobilloDetalle: { type: ['string', 'null'] },
-      cirugias: { type: 'boolean' },
-      cirugiasDetalle: { type: ['string', 'null'] },
-      convulsiones: { type: 'boolean' },
-      convulsionesDetalle: { type: ['string', 'null'] },
-      problemasRespiratorios: { type: 'boolean' },
-      problemasRespiratoriosDetalle: { type: ['string', 'null'] },
-      medicacion: { type: 'boolean' },
-      medicacionDetalle: { type: ['string', 'null'] },
-      alergico: { type: 'boolean' },
-      alergicoDetalle: { type: ['string', 'null'] },
-    }
-  }
 
   // Estado del apto médico físico (distinto de la ficha_medica digital de la
   // inscripción): vigente si venc_ficha_medica todavía no pasó; pendiente si
@@ -70,7 +26,7 @@ export default async function clientesRoutes(app) {
       SELECT c.id_cliente, c.nomap_c, c.activo_c, c.venc_ficha_medica,
              c.fecha_entrega_ficha_medica, fecha_alta.fecha AS fecha_alta,
              c.fecha_baja, c.tipo_baja, c.motivo_baja,
-             c.pin_acceso_c, u.dni_u,
+             c.pin_acceso_c, c.origen_c, c.tutor_nombre_c, u.dni_u,
              (SELECT COUNT(*) FROM huellas_cliente hc WHERE hc.id_cliente = c.id_cliente) AS cantidad_huellas,
              (SELECT STRING_AGG(DISTINCT d.nombre_d, ', ' ORDER BY d.nombre_d)
               FROM inscripcion i
@@ -120,6 +76,7 @@ export default async function clientesRoutes(app) {
       SELECT i.id_inscripto, i.id_actividad, i.id_horario, i.permiso_salida, i.permiso_fotos_redes,
              a.nombre_a, d.id_disciplina, d.nombre_d, i.fecha_inscripcion,
              h.dia_h, h.hora_h, p.nomap_p AS profesor,
+             COALESCE(hs.horarios, '[]'::json) AS horarios, hs.horarios_texto,
              s.id_suscripcion, s.pago_s, s.tipo_pago_s, s.fecha_s,
              s.cantidad_dias, s.inasistencias_s,
              s.entradas_totales, s.entradas_restantes, s.con_profesor
@@ -128,6 +85,7 @@ export default async function clientesRoutes(app) {
       JOIN disciplinas d ON d.id_disciplina = a.id_disciplina
       LEFT JOIN horarios h   ON h.id_horario  = i.id_horario
       LEFT JOIN profesores p ON p.id_profesor = h.id_profesor
+      LEFT JOIN LATERAL (${HORARIOS_DE_INSCRIPCION_SQL}) hs ON true
       LEFT JOIN LATERAL (
         SELECT * FROM suscripciones s2
         WHERE s2.id_inscripto = i.id_inscripto
@@ -262,19 +220,54 @@ export default async function clientesRoutes(app) {
     )
   }
 
+  // Error con código HTTP para cortar la transacción y responder prolijo.
+  const errorHttp = (statusCode, message) => Object.assign(new Error(message), { statusCode })
+
+  // Horarios de una inscripción: acepta id_horarios (array, lo nuevo) o
+  // id_horario (uno solo, compatibilidad). Sin repetidos, en el orden dado.
+  const horariosDe = (insc) => {
+    const lista = Array.isArray(insc.id_horarios) ? insc.id_horarios
+      : insc.id_horario ? [insc.id_horario] : []
+    return [...new Set(lista.map(Number).filter(n => Number.isInteger(n) && n > 0))]
+  }
+
   // ── Helper: crear inscripcion + suscripcion + reserva ─────────
+  // UNA inscripción por actividad contratada: un solo período (suscripción)
+  // y un solo cobro, aunque ocupe varios horarios (uno por día de la semana).
   const crearInscripcion = async (client, id_cliente, insc, id_usuario) => {
+    const id_horarios = horariosDe(insc)
+
+    // Bloquea los horarios elegidos: valida que sean de esta actividad y que
+    // tengan lugar, sin carreras con otra inscripción simultánea.
+    if (id_horarios.length > 0) {
+      const { rows: hs } = await client.query(
+        `SELECT id_horario, id_actividad, cupo_actual, cupo_maximo, dia_h, hora_h
+         FROM horarios WHERE id_horario = ANY($1::bigint[]) ORDER BY id_horario FOR UPDATE`,
+        [id_horarios]
+      )
+      if (hs.length !== id_horarios.length) throw errorHttp(400, 'Uno o más horarios no existen')
+      for (const h of hs) {
+        if (Number(h.id_actividad) !== Number(insc.id_actividad)) {
+          throw errorHttp(400, `El horario ${h.dia_h} ${String(h.hora_h).slice(0, 5)} no pertenece a esa actividad`)
+        }
+        // int8: pg los devuelve como string ("3" >= "10" da true) -> Number
+        if (h.cupo_maximo != null && Number(h.cupo_actual) >= Number(h.cupo_maximo)) {
+          throw errorHttp(409, `Sin cupo en ${h.dia_h} ${String(h.hora_h).slice(0, 5)}`)
+        }
+      }
+    }
+
     const { rows: [inscripcion] } = await client.query(
       `INSERT INTO inscripcion
          (id_cliente, id_actividad, id_horario, fecha_inscripcion,
           permiso_salida, permiso_fotos_redes)
        VALUES ($1,$2,$3,CURRENT_DATE,$4,$5)
        RETURNING id_inscripto`,
-      [id_cliente, insc.id_actividad, insc.id_horario,
+      [id_cliente, insc.id_actividad, id_horarios[0] ?? null,
        insc.permiso_salida || false, insc.permiso_fotos_redes || false]
     )
 
-    const cantidad_dias = insc.cantidad_dias || 1
+    const cantidad_dias = insc.cantidad_dias || id_horarios.length || 1
     const entradas = cantidad_dias * 4
 
     const { rows: [suscripcion] } = await client.query(
@@ -300,13 +293,49 @@ export default async function clientesRoutes(app) {
       })
     }
 
-    if (insc.id_horario) {
+    for (const id_horario of id_horarios) {
+      await client.query(
+        // ON CONFLICT: el trigger de inscripcion ya cargó el horario principal
+        `INSERT INTO inscripcion_horarios (id_inscripto, id_horario) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [inscripcion.id_inscripto, id_horario]
+      )
       await client.query(
         `UPDATE horarios SET cupo_actual = cupo_actual + 1 WHERE id_horario = $1`,
-        [insc.id_horario]
+        [id_horario]
       )
-      await crearReservaMusculacion(client, id_cliente, insc.id_horario)
+      await crearReservaMusculacion(client, id_cliente, id_horario)
     }
+    return inscripcion.id_inscripto
+  }
+
+  // Esquema de cada inscripción que llega en el alta o en "agregar inscripciones".
+  const inscripcionSchema = {
+    type: 'object',
+    required: ['id_actividad'],
+    properties: {
+      id_actividad:        { type: 'integer', minimum: 1 },
+      id_horarios:         { type: 'array', items: { type: 'integer', minimum: 1 }, maxItems: 7 },
+      id_horario:          { type: ['integer', 'null'], minimum: 1 },
+      cantidad_dias:       { type: 'integer', minimum: 1, maximum: 7 },
+      tipo_pago:           { type: 'string', enum: TIPOS_PAGO },
+      pago:                { type: 'boolean' },
+      permiso_salida:      { type: 'boolean' },
+      permiso_fotos_redes: { type: 'boolean' },
+      con_profesor:        { type: ['boolean', 'null'] },
+    },
+  }
+
+  // Responde los errorHttp lanzados dentro de la transacción.
+  const responderError = (reply, e) => {
+    if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ error: e.message })
+    return null
+  }
+
+  // Campos del adulto responsable (clientes menores). Opcionales.
+  const tutorSchemaProps = {
+    tutor_nombre:     { type: ['string', 'null'], maxLength: 255 },
+    tutor_dni:        { type: ['integer', 'null'], minimum: 1000000, maximum: 99999999 },
+    tutor_parentesco: { type: ['string', 'null'], maxLength: 50 },
   }
 
   // POST /api/admin/clientes
@@ -325,107 +354,21 @@ export default async function clientesRoutes(app) {
           tel_emergencia:    { type: 'string' },
           fecha_nac:         { type: 'string', format: 'date' },
           venc_ficha_medica: { type: 'string', format: 'date' },
+          ...tutorSchemaProps,
           ficha_medica:      fichaMedicaSchema,
-          inscripciones:     { type: 'array' },
+          inscripciones:     { type: 'array', items: inscripcionSchema },
         }
       }
     }
   }, async (req, reply) => {
-    const {
-      dni, nombre_apellido, contrasena,
-      direccion, telefono, tel_emergencia, fecha_nac,
-      venc_ficha_medica,
-      ficha_medica, inscripciones = []
-    } = req.body
-
-    const passwordPlano = contrasena || String(dni)
-    const hash = await bcrypt.hash(passwordPlano, 10)
+    const { dni, nombre_apellido, inscripciones = [] } = req.body
 
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
 
-      // 1 — Crear usuario
-      const { rows: [usuario] } = await client.query(
-        `INSERT INTO usuarios (dni_u, password_u, rol_u, activo_u)
-         VALUES ($1, $2, 'Cliente', true) RETURNING id_usuario`,
-        [dni, hash]
-      )
-
-      // 2 — Crear cliente
-      const { rows: [nuevoCliente] } = await client.query(
-        `INSERT INTO clientes
-           (id_usuario, nomap_c, activo_c, venc_ficha_medica,
-            direccion_c, telefono_c, tel_emergencia_c, fecha_nac_c)
-         VALUES ($1,$2,true,$3,$4,$5,$6,$7)
-         RETURNING id_cliente`,
-        [usuario.id_usuario, nombre_apellido,
-         venc_ficha_medica || null, direccion || null, telefono || null,
-         tel_emergencia || null, fecha_nac || null]
-      )
-
-      const id_cliente = nuevoCliente.id_cliente
-
-      // 3 — Crear ficha médica
-      if (ficha_medica) {
-        await client.query(
-          `INSERT INTO ficha_medica (
-            id_cliente, altura, peso, grupo_sanguineo,
-            patologia_columna, patologia_columna_det,
-            otras_patologias, otras_patologias_det,
-            enf_cardiaca, enf_cardiaca_det, lesiones, lesiones_det,
-            practica_deportes, practica_deportes_det,
-            mareos, mareos_det, dolor_cabeza, dolor_cabeza_det,
-            desmayos, desmayos_det, hemorragias_nasales, hemorragias_nasales_det,
-            dolores_articulaciones, dolores_articulaciones_det,
-            pie_plano, pie_plano_det, problemas_rodilla, problemas_rodilla_det,
-            cirugias, cirugias_det, convulsiones, convulsiones_det,
-            problemas_respiratorios, problemas_respiratorios_det,
-            medicacion, medicacion_det, alergico, alergico_det
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-                    $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,
-                    $29,$30,$31,$32,$33,$34,$35,$36,$37,$38)`,
-          [
-            id_cliente,
-            ficha_medica.altura || null, ficha_medica.peso || null,
-            ficha_medica.grupoSanguineo || null,
-            ficha_medica.patologiaColumna || false,
-            ficha_medica.patologiaColumnaDetalle || null,
-            ficha_medica.otrasPatologias || false,
-            ficha_medica.otrasPatologiasDetalle || null,
-            ficha_medica.enfermedadCardiaca || false,
-            ficha_medica.enfermedadCardiacaDetalle || null,
-            ficha_medica.lesiones || false,
-            ficha_medica.lesionesDetalle || null,
-            ficha_medica.practicaDeportes || false,
-            ficha_medica.practicaDeportesDetalle || null,
-            ficha_medica.mareos || false,
-            ficha_medica.mareosDetalle || null,
-            ficha_medica.dolorCabeza || false,
-            ficha_medica.dolorCabezaDetalle || null,
-            ficha_medica.desmayos || false,
-            ficha_medica.desmayosDetalle || null,
-            ficha_medica.hemorragiasNasales || false,
-            ficha_medica.hemorragiasNasalesDetalle || null,
-            ficha_medica.doloresArticulaciones || false,
-            ficha_medica.doloresArticulacionesDetalle || null,
-            ficha_medica.piePlano || false,
-            ficha_medica.piePlanoDetalle || null,
-            ficha_medica.problemasRodillaTobillo || false,
-            ficha_medica.problemasRodillaTobilloDetalle || null,
-            ficha_medica.cirugias || false,
-            ficha_medica.cirugiasDetalle || null,
-            ficha_medica.convulsiones || false,
-            ficha_medica.convulsionesDetalle || null,
-            ficha_medica.problemasRespiratorios || false,
-            ficha_medica.problemasRespiratoriosDetalle || null,
-            ficha_medica.medicacion || false,
-            ficha_medica.medicacionDetalle || null,
-            ficha_medica.alergico || false,
-            ficha_medica.alergicoDetalle || null,
-          ]
-        )
-      }
+      // 1-3 — Usuario, cliente y ficha médica
+      const { id_usuario, id_cliente } = await crearClienteBase(client, req.body)
 
       // 4 — Crear inscripciones, suscripciones y reservas
       for (const insc of inscripciones) {
@@ -433,11 +376,12 @@ export default async function clientesRoutes(app) {
       }
 
       await client.query('COMMIT')
-      return reply.code(201).send({ id_usuario: usuario.id_usuario, id_cliente, nombre_apellido, dni })
+      return reply.code(201).send({ id_usuario, id_cliente, nombre_apellido, dni })
 
     } catch (e) {
       await client.query('ROLLBACK')
       if (e.code === '23505') return reply.code(409).send({ error: 'El DNI ya está registrado' })
+      if (responderError(reply, e)) return reply
       throw e
     } finally {
       client.release()
@@ -458,24 +402,30 @@ export default async function clientesRoutes(app) {
           telefono:          { type: ['string', 'null'] },
           tel_emergencia:    { type: ['string', 'null'] },
           fecha_nac:         { type: ['string', 'null'], format: 'date' },
+          ...tutorSchemaProps,
         }
       }
     }
   }, async (req, reply) => {
     const { nombre_apellido, venc_ficha_medica, activo, direccion,
-            telefono, tel_emergencia, fecha_nac } = req.body
+            telefono, tel_emergencia, fecha_nac,
+            tutor_nombre, tutor_dni, tutor_parentesco } = req.body
     const { rows } = await query(
       `UPDATE clientes SET
-        nomap_c           = COALESCE($1, nomap_c),
-        venc_ficha_medica = COALESCE($2, venc_ficha_medica),
-        activo_c          = COALESCE($3, activo_c),
-        direccion_c       = COALESCE($4, direccion_c),
-        telefono_c        = COALESCE($5, telefono_c),
-        tel_emergencia_c  = COALESCE($6, tel_emergencia_c),
-        fecha_nac_c       = COALESCE($7, fecha_nac_c)
-       WHERE id_cliente = $8 RETURNING *`,
+        nomap_c            = COALESCE($1, nomap_c),
+        venc_ficha_medica  = COALESCE($2, venc_ficha_medica),
+        activo_c           = COALESCE($3, activo_c),
+        direccion_c        = COALESCE($4, direccion_c),
+        telefono_c         = COALESCE($5, telefono_c),
+        tel_emergencia_c   = COALESCE($6, tel_emergencia_c),
+        fecha_nac_c        = COALESCE($7, fecha_nac_c),
+        tutor_nombre_c     = COALESCE($8, tutor_nombre_c),
+        tutor_dni_c        = COALESCE($9, tutor_dni_c),
+        tutor_parentesco_c = COALESCE($10, tutor_parentesco_c)
+       WHERE id_cliente = $11 RETURNING *`,
       [nombre_apellido, venc_ficha_medica, activo, direccion,
-       telefono, tel_emergencia, fecha_nac, req.params.id]
+       telefono, tel_emergencia, fecha_nac,
+       tutor_nombre, tutor_dni, tutor_parentesco, req.params.id]
     )
     if (!rows[0]) return reply.code(404).send({ error: 'Cliente no encontrado' })
     return rows[0]
@@ -646,7 +596,7 @@ export default async function clientesRoutes(app) {
       body: {
         type: 'object',
         properties: {
-          inscripciones: { type: 'array' },
+          inscripciones: { type: 'array', items: inscripcionSchema },
         }
       }
     }
@@ -657,6 +607,8 @@ export default async function clientesRoutes(app) {
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
+      const { rowCount } = await client.query(`SELECT 1 FROM clientes WHERE id_cliente = $1`, [req.params.id])
+      if (!rowCount) throw errorHttp(404, 'Cliente no encontrado')
       for (const insc of inscripciones) {
         await crearInscripcion(client, req.params.id, insc, req.user.id)
       }
@@ -664,6 +616,7 @@ export default async function clientesRoutes(app) {
       return { message: 'Inscripciones agregadas' }
     } catch (e) {
       await client.query('ROLLBACK')
+      if (responderError(reply, e)) return reply
       throw e
     } finally {
       client.release()

@@ -77,16 +77,23 @@ const buscarFichada = (fichadas, fecha, horaH) => {
 //    según sus días/semana (hoy solo cargado para Natación); si no hay precio
 //    cargado para esa disciplina, cae al valor fijo tipeado en el contrato.
 
+// Una inscripción puede ocupar varios horarios (uno por día) con un solo
+// cobro: a cada horario le toca la parte proporcional de ese cobro, así un
+// profesor que da 2 de los 3 días de un alumno cuenta 2/3 de su cuota.
 const calcularPorcentaje = async (id_profesor, id_disciplina, valor, fechaInicio, fechaFinExcl) => {
   const { rows: roster } = await query(`
     SELECT c.id_cliente AS cliente_id, c.nomap_c AS cliente_nombre,
            a.nombre_a, h.dia_h, h.hora_h,
-           COALESCE(pagos.monto, 0) AS monto,
+           COALESCE(pagos.monto / NULLIF(nh.total, 0), 0) AS monto,
            CASE WHEN pagos.monto IS NOT NULL THEN 'Pagado' ELSE 'Pendiente' END AS estado_pago
     FROM inscripcion i
     JOIN clientes    c ON c.id_cliente   = i.id_cliente
-    JOIN horarios    h ON h.id_horario   = i.id_horario
+    JOIN inscripcion_horarios ih ON ih.id_inscripto = i.id_inscripto
+    JOIN horarios    h ON h.id_horario   = ih.id_horario
     JOIN actividades a ON a.id_actividad = i.id_actividad
+    CROSS JOIN LATERAL (
+      SELECT COUNT(*) AS total FROM inscripcion_horarios ih2 WHERE ih2.id_inscripto = i.id_inscripto
+    ) nh
     LEFT JOIN LATERAL (
       SELECT SUM(m.monto_m) AS monto
       FROM suscripciones s
@@ -174,7 +181,8 @@ const calcularMontoFijo = async (id_profesor, id_disciplina, valor, fechaInicio,
     JOIN suscripciones s ON s.id_suscripcion = m.id_suscripcion
     JOIN inscripcion   i ON i.id_inscripto   = s.id_inscripto
     JOIN clientes      c ON c.id_cliente     = i.id_cliente
-    JOIN horarios      h ON h.id_horario     = i.id_horario
+    JOIN inscripcion_horarios ih ON ih.id_inscripto = i.id_inscripto
+    JOIN horarios      h ON h.id_horario     = ih.id_horario
     JOIN actividades   a ON a.id_actividad   = i.id_actividad
     JOIN disciplinas   d ON d.id_disciplina  = a.id_disciplina
     LEFT JOIN precios  pr ON pr.id_precio    = COALESCE(a.id_precio, d.id_precio)
@@ -229,12 +237,22 @@ const condicionesDe = async (id_contrato) => {
 }
 
 const FECHA_RE = /^\d{4}-\d{2}-\d{2}$/
+// Mismos valores que el CHECK de movimientos.medio_pago_m (el pago genera un Egreso)
+const MEDIOS_PAGO = ['Efectivo', 'Debito', 'Transferencia', 'Credito', 'Otro']
+// Espacio de nombres de pg_advisory_xact_lock para el pago de sueldos
+const LOCK_PAGO_SUELDO = 2001
+// Fecha real del calendario (la regex sola acepta 2026-02-30)
+const fechaReal = (s) => {
+  if (!FECHA_RE.test(s)) return false
+  const d = new Date(`${s}T00:00:00Z`)
+  return !isNaN(d) && d.toISOString().slice(0, 10) === s
+}
 
 // Valida desde/hasta (ambas inclusive tal como las elige el usuario) y
 // devuelve el rango [fechaInicio, fechaFinExcl) que esperan las funciones de
 // cálculo de arriba.
 const validarRango = (desde, hasta) => {
-  if (!desde || !hasta || !FECHA_RE.test(desde) || !FECHA_RE.test(hasta)) {
+  if (!desde || !hasta || !fechaReal(desde) || !fechaReal(hasta)) {
     return { error: 'Los parámetros desde y hasta son requeridos, en formato YYYY-MM-DD' }
   }
   if (hasta < desde) {
@@ -393,23 +411,40 @@ export default async function sueldosRoutes(app) {
   })
 
   // POST /api/admin/sueldos/pago — Registrar pago de sueldo
-  app.post('/pago', admin, async (req, reply) => {
+  app.post('/pago', {
+    ...admin,
+    schema: {
+      body: {
+        type: 'object',
+        required: ['profesor_id', 'desde', 'hasta', 'monto', 'medio_pago'],
+        properties: {
+          profesor_id:        { type: 'integer', minimum: 1 },
+          profesor_nombre:    { type: ['string', 'null'], maxLength: 255 },
+          desde:              { type: 'string', format: 'date' },
+          hasta:              { type: 'string', format: 'date' },
+          monto:              { type: 'number', exclusiveMinimum: 0, maximum: 9999999999 },
+          medio_pago:         { type: 'string', enum: MEDIOS_PAGO },
+          numero_comprobante: { type: ['string', 'null'], maxLength: 100 },
+          observaciones:      { type: ['string', 'null'] },
+          fecha:              { type: ['string', 'null'], format: 'date' },
+          detalle:            {},
+        },
+      },
+    },
+  }, async (req, reply) => {
     const {
-      profesor_id, profesor_nombre, desde, hasta, monto,
-      medio_pago, numero_comprobante, observaciones, fecha, detalle,
+      profesor_id, desde, hasta, medio_pago, numero_comprobante, observaciones, fecha, detalle,
     } = req.body
+    let { profesor_nombre } = req.body
+    // 2 decimales (numeric(12,2)): evita 10.005 guardado distinto de lo mostrado
+    const monto = Math.round(Number(req.body.monto) * 100) / 100
 
-    if (!profesor_id || !desde || !hasta || !monto || !medio_pago) {
-      return reply.code(400).send({
-        error: 'Faltan campos requeridos: profesor_id, desde, hasta, monto, medio_pago',
-      })
+    if (hasta < desde) {
+      return reply.code(400).send({ error: 'La fecha hasta no puede ser anterior a la fecha desde' })
     }
-    if (!FECHA_RE.test(desde) || !FECHA_RE.test(hasta)) {
-      return reply.code(400).send({ error: 'desde y hasta deben estar en formato YYYY-MM-DD' })
-    }
-    if (monto <= 0) {
-      return reply.code(400).send({ error: 'El monto debe ser mayor a 0' })
-    }
+    const { rows: [prof] } = await query(`SELECT nomap_p FROM profesores WHERE id_profesor = $1`, [profesor_id])
+    if (!prof) return reply.code(404).send({ error: 'Profesor no encontrado' })
+    profesor_nombre = prof.nomap_p
 
     // Sin columna propia para guardar el detalle del cálculo, lo dejamos
     // en observaciones (si el usuario no cargó una propia) para que el
@@ -420,6 +455,9 @@ export default async function sueldosRoutes(app) {
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
+      // Un pago a la vez por profesor: dos clics simultáneos (o dos
+      // pestañas) no pueden pasar los dos el control de superposición.
+      await client.query('SELECT pg_advisory_xact_lock($1, $2)', [LOCK_PAGO_SUELDO, profesor_id])
 
       // Un período ya pagado que se superponga con el nuevo bloquea el alta
       // (evita pagar dos veces el mismo tramo, pero permite tramos distintos
@@ -450,11 +488,19 @@ export default async function sueldosRoutes(app) {
         fecha || new Date().toISOString().split('T')[0],
       ])
 
-      const { rows: [categoria] } = await client.query(`
-        SELECT id_categoria FROM categorias_movimiento WHERE nombre_cm = 'Sueldo' LIMIT 1
+      // Sin la categoría 'Sueldo' el pago quedaba registrado pero sin el
+      // Egreso en caja: se crea si falta.
+      let { rows: [categoria] } = await client.query(`
+        SELECT id_categoria FROM categorias_movimiento WHERE nombre_cm = 'Sueldo' AND tipo_cm = 'Egreso' LIMIT 1
       `)
+      if (!categoria) {
+        ({ rows: [categoria] } = await client.query(`
+          INSERT INTO categorias_movimiento (nombre_cm, tipo_cm, activo_cm)
+          VALUES ('Sueldo', 'Egreso', true) RETURNING id_categoria
+        `))
+      }
 
-      if (categoria) {
+      {
         await client.query(`
           INSERT INTO movimientos (
             id_categoria, id_usuario, tipo_m, monto_m,
