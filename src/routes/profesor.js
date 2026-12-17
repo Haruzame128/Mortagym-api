@@ -1,5 +1,11 @@
 import { query, pool } from "../config/database.js";
 
+// Mismos valores que el CHECK de cronograma.mes_c
+const MESES = [
+  "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+  "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+];
+
 export default async function profesorRoutes(app) {
   const profesor = {
     preHandler: [app.authenticate, app.authorize("Profesor")],
@@ -42,7 +48,11 @@ export default async function profesorRoutes(app) {
                'Sin patologías'
              ) AS patologias
       FROM profesores p
-      JOIN horarios h    ON h.id_profesor  = p.id_profesor
+      -- titular del horario o co-profesor (horario_profesores): los dos cobran por él
+      JOIN horarios h    ON (h.id_profesor = p.id_profesor OR EXISTS (
+             SELECT 1 FROM horario_profesores hp
+             WHERE hp.id_horario = h.id_horario AND hp.id_profesor = p.id_profesor
+           ))
       JOIN actividades a ON a.id_actividad = h.id_actividad
       JOIN disciplinas d ON d.id_disciplina = a.id_disciplina
       JOIN inscripcion_horarios ih ON ih.id_horario = h.id_horario
@@ -126,8 +136,8 @@ export default async function profesorRoutes(app) {
           required: ["id_cliente", "mes", "dias"],
           properties: {
             id_cliente: { type: "integer" },
-            mes: { type: "string" },
-            semana: { type: "integer" },
+            mes: { type: "string", enum: MESES },
+            semana: { type: "integer", minimum: 1 },
             dias: {
               type: "array",
               items: {
@@ -171,7 +181,11 @@ export default async function profesorRoutes(app) {
          JOIN actividades a ON a.id_actividad = h.id_actividad
          JOIN inscripcion_horarios ih ON ih.id_horario = h.id_horario
          JOIN inscripcion i ON i.id_inscripto = ih.id_inscripto AND i.id_actividad = a.id_actividad
-         WHERE h.id_profesor = $1 AND i.id_cliente = $2
+         WHERE (h.id_profesor = $1 OR EXISTS (
+                 SELECT 1 FROM horario_profesores hp
+                 WHERE hp.id_horario = h.id_horario AND hp.id_profesor = $1
+               ))
+           AND i.id_cliente = $2
          LIMIT 1`,
         [id_profesor, id_cliente],
       );

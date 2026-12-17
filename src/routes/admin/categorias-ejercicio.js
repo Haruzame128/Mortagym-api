@@ -1,5 +1,15 @@
 import { query } from "../../config/database.js";
 
+// :id numérico (evita el 500 de Postgres con "abc" o ids fuera de rango).
+const paramsId = {
+  type: "object",
+  required: ["id"],
+  properties: { id: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER } },
+};
+
+// 23503 = FK violada; 23001 = FK con ON DELETE RESTRICT (rutinas -> ejercicios).
+const esErrorFk = (err) => err.code === "23503" || err.code === "23001";
+
 export default async function categoriasEjercicioRoutes(app) {
   const ver = { preHandler: [app.authenticate, app.requierePermiso("ejercicios.ver")] };
   const gestionar = { preHandler: [app.authenticate, app.requierePermiso("ejercicios.gestionar")] };
@@ -23,7 +33,8 @@ export default async function categoriasEjercicioRoutes(app) {
         body: {
           type: "object",
           required: ["nombre"],
-          properties: { nombre: { type: "string" } },
+          // nombre_categoria es varchar(50); no se aceptan nombres de solo espacios.
+          properties: { nombre: { type: "string", minLength: 1, maxLength: 50, pattern: "\\S" } },
         },
       },
     },
@@ -31,7 +42,7 @@ export default async function categoriasEjercicioRoutes(app) {
       try {
         const { rows } = await query(
           `INSERT INTO categorias_ejercicio (nombre_categoria) VALUES ($1) RETURNING *`,
-          [req.body.nombre],
+          [req.body.nombre.trim()],
         );
         return reply.code(201).send(rows[0]);
       } catch (err) {
@@ -47,7 +58,13 @@ export default async function categoriasEjercicioRoutes(app) {
   // de esos ejercicios ya está usado en una rutina, no se puede borrar sin
   // perder ese historial: se desactiva en su lugar y, como sigue "adentro"
   // de la categoría, la categoría no se termina de borrar.
-  app.delete("/:id", gestionar, async (req, reply) => {
+  app.delete("/:id", { ...gestionar, schema: { params: paramsId } }, async (req, reply) => {
+    const { rowCount: existe } = await query(
+      "SELECT 1 FROM categorias_ejercicio WHERE id_categoria = $1",
+      [req.params.id],
+    );
+    if (!existe) return reply.code(404).send({ error: "Categoría no encontrada" });
+
     const { rows: ejercicios } = await query(
       "SELECT id_ejercicio FROM ejercicios WHERE id_categoria = $1",
       [req.params.id],
@@ -60,7 +77,7 @@ export default async function categoriasEjercicioRoutes(app) {
         await query("DELETE FROM ejercicios WHERE id_ejercicio = $1", [id_ejercicio]);
         eliminados++;
       } catch (err) {
-        if (err.code !== "23503") throw err;
+        if (!esErrorFk(err)) throw err;
         await query("UPDATE ejercicios SET activo_e = false WHERE id_ejercicio = $1", [id_ejercicio]);
         desactivados++;
       }
@@ -78,7 +95,14 @@ export default async function categoriasEjercicioRoutes(app) {
       });
     }
 
-    await query("DELETE FROM categorias_ejercicio WHERE id_categoria = $1", [req.params.id]);
+    try {
+      await query("DELETE FROM categorias_ejercicio WHERE id_categoria = $1", [req.params.id]);
+    } catch (err) {
+      // Alguien cargó un ejercicio nuevo en la categoría mientras se borraba.
+      if (esErrorFk(err))
+        return reply.code(409).send({ error: "La categoría tiene ejercicios nuevos: volvé a intentar", eliminados, desactivados });
+      throw err;
+    }
     return { message: `Categoría eliminada junto con ${eliminados} ejercicio(s)`, eliminados };
   });
 }

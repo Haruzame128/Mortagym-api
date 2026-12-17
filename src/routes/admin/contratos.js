@@ -1,5 +1,5 @@
 import { query, pool } from '../../config/database.js'
-import { validarCondiciones, ContratoError } from '../../services/contratos.js'
+import { validarCondiciones, verificarDisciplinas, ContratoError } from '../../services/contratos.js'
 
 export default async function contratosRoutes(app) {
   const admin = { preHandler: [app.authenticate, app.authorize('Administrador')] }
@@ -29,6 +29,7 @@ export default async function contratosRoutes(app) {
 
       if (condiciones !== undefined) {
         validarCondiciones(condiciones)
+        await verificarDisciplinas(client, condiciones)
         await client.query(`DELETE FROM contrato_condiciones WHERE id_contrato = $1`, [req.params.id])
         for (const c of condiciones) {
           await client.query(

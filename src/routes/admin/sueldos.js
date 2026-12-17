@@ -102,7 +102,11 @@ const calcularPorcentaje = async (id_profesor, id_disciplina, valor, fechaInicio
         AND m.tipo_m = 'Ingreso' AND m.anulado_m = false
         AND m.fecha_m >= $3 AND m.fecha_m < $4
     ) pagos ON true
-    WHERE ${ES_PROFESOR_DEL_HORARIO_SQL} AND a.id_disciplina = $2 AND c.activo_c = true
+    -- Un alumno dado de baja HOY que pagó en el rango cuenta igual (como en
+    -- monto_fijo): activo_c es el estado actual, no el del período, y sin
+    -- esto recalcular un período viejo daría otro número.
+    WHERE ${ES_PROFESOR_DEL_HORARIO_SQL} AND a.id_disciplina = $2
+      AND (c.activo_c = true OR pagos.monto IS NOT NULL)
     ORDER BY c.nomap_c
   `, [id_profesor, id_disciplina, fechaInicio, fechaFinExcl])
 
@@ -208,21 +212,116 @@ const calcularCondicion = async (id_profesor, cond, fechaInicio, fechaFinExcl) =
   return calcularMontoFijo(id_profesor, id_disciplina, valor, fechaInicio, fechaFinExcl)
 }
 
-// Profesores + el contrato que regía DURANTE el rango liquidado (no el
-// vigente hoy). Sin esto, recalcular un período viejo después de una
-// renovación da otro número.
-const contratoDelRango = async (fechaInicio, fechaFinExcl) => {
+// Redondeo a centavos (half-up; el EPSILON evita que 10.005 quede en 10.00)
+const redondear2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100
+
+const sumarDias = (fecha, dias) => {
+  const d = new Date(`${fecha}T00:00:00Z`)
+  d.setUTCDate(d.getUTCDate() + dias)
+  return d.toISOString().slice(0, 10)
+}
+
+// Profesores con algún contrato que se superpone con el rango liquidado.
+const profesoresDelRango = async (fechaInicio, fechaFinExcl) => {
   const { rows } = await query(`
-    SELECT DISTINCT ON (p.id_profesor)
-           p.id_profesor, p.nomap_p, c.id_contrato
+    SELECT p.id_profesor, p.nomap_p
     FROM profesores p
-    JOIN contratos_profesor c
-      ON c.id_profesor = p.id_profesor
-     AND c.fecha_alta < $2
-     AND (c.fecha_baja IS NULL OR c.fecha_baja >= $1)
-    ORDER BY p.id_profesor, c.fecha_alta DESC
+    WHERE EXISTS (
+      SELECT 1 FROM contratos_profesor c
+      WHERE c.id_profesor = p.id_profesor
+        AND c.fecha_alta < $2
+        AND (c.fecha_baja IS NULL OR c.fecha_baja >= $1)
+    )
+    ORDER BY p.id_profesor
   `, [fechaInicio, fechaFinExcl])
   return rows
+}
+
+// Contratos que regían DURANTE el rango (no el vigente hoy) y el tramo del
+// rango que le toca a cada uno: si el contrato cambió a mitad del período,
+// cada parte se liquida con su contrato (prorrateo). Un contrato cubre desde
+// su alta hasta su baja inclusive, o hasta el día anterior al alta del
+// siguiente (en una renovación el día del cambio ya es del contrato nuevo).
+const tramosDelRango = async (id_profesor, fechaInicio, fechaFinExcl) => {
+  const { rows } = await query(`
+    SELECT id_contrato, fecha_alta, fecha_vencimiento, estado,
+           fecha_alta::text AS alta_txt, fecha_baja::text AS baja_txt
+    FROM contratos_profesor
+    WHERE id_profesor = $1 AND fecha_alta < $3
+      AND (fecha_baja IS NULL OR fecha_baja >= $2)
+    ORDER BY fecha_alta, id_contrato
+  `, [id_profesor, fechaInicio, fechaFinExcl])
+
+  const tramos = []
+  rows.forEach((c, i) => {
+    const desde = c.alta_txt > fechaInicio ? c.alta_txt : fechaInicio
+    let hastaExcl = fechaFinExcl
+    if (c.baja_txt) {
+      const finBaja = sumarDias(c.baja_txt, 1)
+      if (finBaja < hastaExcl) hastaExcl = finBaja
+    }
+    const siguiente = rows[i + 1]
+    if (siguiente && siguiente.alta_txt < hastaExcl) hastaExcl = siguiente.alta_txt
+    if (desde < hastaExcl) {
+      const { alta_txt, baja_txt, ...contrato } = c
+      tramos.push({ contrato, desde, hastaExcl })
+    }
+  })
+  return tramos
+}
+
+// Cálculo completo de un profesor en el rango; null si no tenía contrato.
+// Lo usan el listado y el detalle, así los dos dan siempre el mismo número.
+const calcularSueldo = async (id_profesor, fechaInicio, fechaFinExcl) => {
+  const tramos = await tramosDelRango(id_profesor, fechaInicio, fechaFinExcl)
+  if (tramos.length === 0) return null
+
+  const condiciones = []
+  for (const t of tramos) {
+    const conds = await condicionesDe(t.contrato.id_contrato)
+    for (const cond of conds) {
+      const r = await calcularCondicion(id_profesor, cond, t.desde, t.hastaExcl)
+      condiciones.push({
+        id_contrato: t.contrato.id_contrato,
+        desde: t.desde,
+        hasta: sumarDias(t.hastaExcl, -1),
+        id_disciplina: cond.id_disciplina,
+        disciplina: cond.disciplina,
+        modalidad: cond.modalidad,
+        valor: cond.valor,
+        monto: redondear2(r.monto),
+        clientes: r.clientes,
+        horas: r.horas,
+        detalle: r.detalle,
+      })
+    }
+  }
+
+  return {
+    contrato: tramos[tramos.length - 1].contrato,
+    contratos: tramos.map(t => ({ ...t.contrato, desde: t.desde, hasta: sumarDias(t.hastaExcl, -1) })),
+    condiciones,
+    clientes_pagos: condiciones.reduce((sum, c) => sum + c.clientes, 0),
+    monto_final: redondear2(condiciones.reduce((sum, c) => sum + c.monto, 0)),
+  }
+}
+
+// "Pagado" solo si los pagos registrados cubren TODO el rango consultado;
+// si cubren una parte, queda "Pendiente" con pago_parcial = true. Los pagos
+// de un profesor nunca se superponen (lo controla POST /pago), así que
+// sumar los días cubiertos alcanza.
+const estadoPago = async (id_profesor, desde, hasta) => {
+  const { rows: [r] } = await query(`
+    SELECT COALESCE(SUM(LEAST(fecha_hasta, $3::date) - GREATEST(fecha_desde, $2::date) + 1), 0)::int AS cubiertos,
+           ($3::date - $2::date + 1) AS total
+    FROM sueldos_pagados
+    WHERE id_profesor = $1 AND fecha_desde <= $3 AND fecha_hasta >= $2
+  `, [id_profesor, desde, hasta])
+  const cubiertos = Number(r.cubiertos)
+  return {
+    estado: cubiertos >= Number(r.total) ? 'Pagado' : 'Pendiente',
+    pago_parcial: cubiertos > 0 && cubiertos < Number(r.total),
+  }
 }
 
 const condicionesDe = async (id_contrato) => {
@@ -273,38 +372,38 @@ export default async function sueldosRoutes(app) {
     if (rango.error) return reply.code(400).send({ error: rango.error })
     const { fechaInicio, fechaFinExcl } = rango
 
-    const profesores = await contratoDelRango(fechaInicio, fechaFinExcl)
+    const profesores = await profesoresDelRango(fechaInicio, fechaFinExcl)
 
     const sueldos = await Promise.all(
       profesores.map(async (prof) => {
-        const condiciones = await condicionesDe(prof.id_contrato)
+        const calculo = await calcularSueldo(prof.id_profesor, fechaInicio, fechaFinExcl)
+        if (!calculo) return null
+        const pago = await estadoPago(prof.id_profesor, desde, hasta)
 
-        let monto = 0
-        let clientes_pagos = 0
-        for (const cond of condiciones) {
-          const r = await calcularCondicion(prof.id_profesor, cond, fechaInicio, fechaFinExcl)
-          monto += r.monto
-          clientes_pagos += r.clientes
-        }
-
-        const { rows: pagado } = await query(`
-          SELECT id_sueldo FROM sueldos_pagados
-          WHERE id_profesor = $1 AND fecha_desde <= $3 AND fecha_hasta >= $2
-          LIMIT 1
-        `, [prof.id_profesor, desde, hasta])
+        // Si el contrato cambió en el rango, la misma condición puede venir
+        // de los dos contratos: se lista una vez.
+        const vistas = new Set()
+        const condiciones = calculo.condiciones
+          .map(c => ({ disciplina: c.disciplina, modalidad: c.modalidad, valor: c.valor }))
+          .filter(c => {
+            const k = `${c.disciplina}|${c.modalidad}|${c.valor}`
+            if (vistas.has(k)) return false
+            vistas.add(k)
+            return true
+          })
 
         return {
           profesor_id: prof.id_profesor,
           profesor_nombre: prof.nomap_p,
-          condiciones: condiciones.map(c => ({ disciplina: c.disciplina, modalidad: c.modalidad, valor: c.valor })),
-          clientes_pagos,
-          monto: parseFloat(monto.toFixed(2)),
-          estado: pagado.length > 0 ? 'Pagado' : 'Pendiente',
+          condiciones,
+          clientes_pagos: calculo.clientes_pagos,
+          monto: calculo.monto_final,
+          ...pago,
         }
       }),
     )
 
-    return sueldos
+    return sueldos.filter(Boolean)
   })
 
   // GET /api/admin/sueldos/historial — Historial de pagos
@@ -322,7 +421,10 @@ export default async function sueldosRoutes(app) {
   })
 
   // GET /api/admin/sueldos/profesor/:id?desde=YYYY-MM-DD&hasta=YYYY-MM-DD — Detalle de cálculo
-  app.get('/profesor/:id', admin, async (req, reply) => {
+  app.get('/profesor/:id', {
+    ...admin,
+    schema: { params: { type: 'object', properties: { id: { type: 'integer', minimum: 1 } } } },
+  }, async (req, reply) => {
     const { id } = req.params
     const { desde, hasta } = req.query
     const rango = validarRango(desde, hasta)
@@ -334,53 +436,20 @@ export default async function sueldosRoutes(app) {
     `, [id])
     if (!profesor) return reply.code(404).send({ error: 'Profesor no encontrado' })
 
-    const { rows: [contratoDelRangoRow] } = await query(`
-      SELECT id_contrato, fecha_alta, fecha_vencimiento, estado
-      FROM contratos_profesor
-      WHERE id_profesor = $1 AND fecha_alta < $3
-        AND (fecha_baja IS NULL OR fecha_baja >= $2)
-      ORDER BY fecha_alta DESC
-      LIMIT 1
-    `, [id, fechaInicio, fechaFinExcl])
-
-    if (!contratoDelRangoRow) {
+    const calculo = await calcularSueldo(id, fechaInicio, fechaFinExcl)
+    if (!calculo) {
       return reply.code(404).send({ error: 'El profesor no tenía contrato vigente en ese período' })
     }
 
-    const condiciones = await condicionesDe(contratoDelRangoRow.id_contrato)
-
-    const condicionesConMonto = await Promise.all(condiciones.map(async (cond) => {
-      const r = await calcularCondicion(id, cond, fechaInicio, fechaFinExcl)
-      return {
-        id_disciplina: cond.id_disciplina,
-        disciplina: cond.disciplina,
-        modalidad: cond.modalidad,
-        valor: cond.valor,
-        monto: parseFloat(r.monto.toFixed(2)),
-        clientes: r.clientes,
-        horas: r.horas,
-        detalle: r.detalle,
-      }
-    }))
-
-    const monto_final = condicionesConMonto.reduce((sum, c) => sum + c.monto, 0)
-    const clientes_pagos = condicionesConMonto.reduce((sum, c) => sum + c.clientes, 0)
-
-    const { rows: pagado } = await query(`
-      SELECT id_sueldo FROM sueldos_pagados
-      WHERE id_profesor = $1 AND fecha_desde <= $3 AND fecha_hasta >= $2
-    `, [id, desde, hasta])
+    const pago = await estadoPago(id, desde, hasta)
 
     return {
       profesor_id: profesor.id_profesor,
       profesor_nombre: profesor.nomap_p,
       desde,
       hasta,
-      contrato: contratoDelRangoRow,
-      condiciones: condicionesConMonto,
-      clientes_pagos,
-      monto_final: parseFloat(monto_final.toFixed(2)),
-      estado: pagado.length > 0 ? 'Pagado' : 'Pendiente',
+      ...calculo,
+      ...pago,
     }
   })
 
@@ -388,24 +457,81 @@ export default async function sueldosRoutes(app) {
   // en clases "por_hora". Solo se guarda fila cuando asistio=false (marcar
   // que faltó); si se destilda (vuelve a asistio=true) se borra la fila,
   // porque el default sin fila ya es "sí dio la clase".
-  app.put('/asistencia', admin, async (req, reply) => {
+  // Antes de guardar se valida todo el lote: fecha real, que el horario sea
+  // del profesor (titular o co-profesor) y que la fecha caiga en el día de la
+  // semana del horario. Si una marca está mal no se guarda ninguna.
+  app.put('/asistencia', {
+    ...admin,
+    schema: {
+      body: {
+        type: 'object',
+        required: ['id_profesor', 'marcas'],
+        properties: {
+          id_profesor: { type: 'integer', minimum: 1 },
+          marcas: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['id_horario', 'fecha'],
+              properties: {
+                id_horario: { type: 'integer', minimum: 1 },
+                fecha: { type: 'string' },
+                asistio: { type: 'boolean' },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, async (req, reply) => {
     const { id_profesor, marcas } = req.body
-    if (!id_profesor || !Array.isArray(marcas)) {
-      return reply.code(400).send({ error: 'id_profesor y marcas (array) son requeridos' })
-    }
+
     for (const m of marcas) {
-      if (!m.id_horario || !m.fecha) continue
-      if (m.asistio === false) {
-        await query(`
-          INSERT INTO asistencia_profesor (id_horario, id_profesor, fecha, asistio, actualizado_en)
-          VALUES ($1, $2, $3, false, now())
-          ON CONFLICT (id_horario, id_profesor, fecha) DO UPDATE SET asistio = false, actualizado_en = now()
-        `, [m.id_horario, id_profesor, m.fecha])
-      } else {
-        await query(`
-          DELETE FROM asistencia_profesor WHERE id_horario = $1 AND id_profesor = $2 AND fecha = $3
-        `, [m.id_horario, id_profesor, m.fecha])
+      if (!fechaReal(m.fecha)) {
+        return reply.code(400).send({ error: `Fecha inválida: ${m.fecha} (formato YYYY-MM-DD)` })
       }
+    }
+
+    const idsHorario = [...new Set(marcas.map(m => m.id_horario))]
+    const { rows: horarios } = idsHorario.length === 0 ? { rows: [] } : await query(`
+      SELECT h.id_horario, h.dia_h FROM horarios h
+      WHERE h.id_horario = ANY($2::bigint[]) AND ${ES_PROFESOR_DEL_HORARIO_SQL}
+    `, [id_profesor, idsHorario])
+    const diaDe = new Map(horarios.map(h => [Number(h.id_horario), h.dia_h]))
+
+    for (const m of marcas) {
+      const dia = diaDe.get(Number(m.id_horario))
+      if (!dia) {
+        return reply.code(400).send({ error: `El horario ${m.id_horario} no es de este profesor` })
+      }
+      const diaFecha = DIAS_SEMANA[new Date(`${m.fecha}T00:00:00Z`).getUTCDay()]
+      if (diaFecha !== dia) {
+        return reply.code(400).send({ error: `La fecha ${m.fecha} es ${diaFecha}, pero el horario es los ${dia}` })
+      }
+    }
+
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      for (const m of marcas) {
+        if (m.asistio === false) {
+          await client.query(`
+            INSERT INTO asistencia_profesor (id_horario, id_profesor, fecha, asistio, actualizado_en)
+            VALUES ($1, $2, $3, false, now())
+            ON CONFLICT (id_horario, id_profesor, fecha) DO UPDATE SET asistio = false, actualizado_en = now()
+          `, [m.id_horario, id_profesor, m.fecha])
+        } else {
+          await client.query(`
+            DELETE FROM asistencia_profesor WHERE id_horario = $1 AND id_profesor = $2 AND fecha = $3
+          `, [m.id_horario, id_profesor, m.fecha])
+        }
+      }
+      await client.query('COMMIT')
+    } catch (e) {
+      await client.query('ROLLBACK')
+      throw e
+    } finally {
+      client.release()
     }
     return { message: 'Asistencia actualizada' }
   })

@@ -135,9 +135,10 @@ describe('sueldos: calculo por modalidad', () => {
     const r = await sueldo(ids.p2)
     assert.equal(r.status, 200)
     const c = r.body.condiciones[0]
-    // recaudado = 10000 + 10000.65 + 1000 = 21000.65 (C3 inactivo excluido) -> 10% = 2100.065
-    assert.equal(c.clientes, 3)
-    assert.ok([2100.06, 2100.07].includes(c.monto), String(c.monto))
+    // recaudado = 10000 + 10000.65 + 5000 + 1000 = 26000.65 -> 10% = 2600.065
+    // C3 (inactivo hoy) pagó en el rango: cuenta igual que en monto_fijo (ver test INCONSISTENCIA)
+    assert.equal(c.clientes, 4)
+    assert.ok([2600.06, 2600.07].includes(c.monto), String(c.monto))
   })
   test('INCONSISTENCIA: porcentaje excluye alumnos inactivos que si pagaron en el rango; monto_fijo los incluye', async () => {
     const pct = (await sueldo(ids.p2)).body.condiciones[0]

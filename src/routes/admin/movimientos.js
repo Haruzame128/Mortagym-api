@@ -1,5 +1,8 @@
 import { query } from '../../config/database.js'
 
+// Redondeo a centavos (half-up; el EPSILON evita que 10.005 quede en 10.00)
+const redondear2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100
+
 export default async function movimientosRoutes(app) {
 
   const admin = { preHandler: [app.authenticate, app.authorize('Administrador', 'Recepcion')] }
@@ -135,18 +138,20 @@ export default async function movimientosRoutes(app) {
 
     const { rows } = await query(sql, params)
 
-    const ingresos = rows
+    // Sumar floats acumula error (0.1 + 0.2 = 0.30000000000000004): los
+    // montos son de 2 decimales, así que se redondea el resultado a centavos.
+    const ingresos = redondear2(rows
       .filter(r => r.tipo_m === 'Ingreso')
-      .reduce((sum, r) => sum + parseFloat(r.total || 0), 0)
+      .reduce((sum, r) => sum + parseFloat(r.total || 0), 0))
 
-    const egresos = rows
+    const egresos = redondear2(rows
       .filter(r => r.tipo_m === 'Egreso')
-      .reduce((sum, r) => sum + parseFloat(r.total || 0), 0)
+      .reduce((sum, r) => sum + parseFloat(r.total || 0), 0))
 
     return {
       ingresos,
       egresos,
-      balance: ingresos - egresos,
+      balance: redondear2(ingresos - egresos),
       detalles: rows
     }
   })
@@ -174,14 +179,16 @@ export default async function movimientosRoutes(app) {
       GROUP BY EXTRACT(MONTH FROM m.fecha_m), m.tipo_m
     `, soloPropios ? [anio, req.user.id] : [anio])
 
-    const balances = MESES_CORTOS.map((mes, i) => ({ mes, mes_num: i + 1, ingresos: 0, egresos: 0 }))
+    // Cada entrada lleva su año: el gráfico es de un solo año, pero así no
+    // hay forma de confundir "Mar" de un año con el de otro.
+    const balances = MESES_CORTOS.map((mes, i) => ({ mes, mes_num: i + 1, anio, ingresos: 0, egresos: 0 }))
     rows.forEach(row => {
       const balance = balances[row.mes_num - 1]
       if (!balance) return
       if (row.tipo_m === 'Ingreso') {
-        balance.ingresos += parseFloat(row.total)
+        balance.ingresos = redondear2(balance.ingresos + parseFloat(row.total))
       } else {
-        balance.egresos += parseFloat(row.total)
+        balance.egresos = redondear2(balance.egresos + parseFloat(row.total))
       }
     })
 

@@ -1,6 +1,8 @@
 import bcrypt from "bcrypt";
 import { query, pool } from "../../config/database.js";
-import { crearContrato, obtenerCondiciones, ContratoError } from "../../services/contratos.js";
+import {
+  crearContrato, obtenerCondiciones, ContratoError, validarDatosContrato, fechaAltaEfectiva,
+} from "../../services/contratos.js";
 
 // Mismo criterio que ya se usa para el apto médico de clientes: vigente si
 // venc_ficha_medica no pasó; pendiente si nunca se entregó pero todavía está
@@ -19,6 +21,7 @@ export default async function profesoresRoutes(app) {
   const admin = {
     preHandler: [app.authenticate, app.authorize("Administrador")],
   };
+  const paramsId = { type: "object", properties: { id: { type: "integer", minimum: 1 } } };
 
   // GET /api/admin/profesores
   // Usa v_profesores_contrato: trae el contrato vigente (si hay) y sus
@@ -201,35 +204,48 @@ export default async function profesoresRoutes(app) {
   // PUT /api/admin/profesores/:id
   // activo_p ya no se toca acá: lo derivan las funciones de contrato
   // (rescindir_contrato_profesor / vencer_contratos_profesor / crearContrato).
+  // Actualización parcial: solo se tocan los campos que vienen en el body;
+  // un campo enviado como null o "" se vacía (antes COALESCE lo ignoraba y no
+  // había forma de borrar, por ejemplo, un mail).
+  const CAMPOS_PROFESOR = {
+    direccion: "direccion_p", telefono: "telefono_p", celular: "celular_p",
+    fecha_nac: "fecha_nac_p", mail: "mail_p",
+  };
   app.put("/:id", {
     ...admin,
     schema: {
+      params: paramsId,
       body: {
         type: "object",
         properties: {
-          nombre_apellido: { type: "string" },
-          direccion: { type: "string" },
-          telefono: { type: "string" },
-          celular: { type: "string" },
-          fecha_nac: { type: ["string", "null"], format: "date" },
-          mail: { type: ["string", "null"], format: "email" },
+          nombre_apellido: { type: "string", minLength: 1 },
+          direccion: { type: ["string", "null"] },
+          telefono: { type: ["string", "null"] },
+          celular: { type: ["string", "null"] },
+          fecha_nac: { anyOf: [{ type: "string", format: "date" }, { type: "string", maxLength: 0 }, { type: "null" }] },
+          mail: { anyOf: [{ type: "string", format: "email" }, { type: "string", maxLength: 0 }, { type: "null" }] },
         },
       },
     },
   }, async (req, reply) => {
-    const {
-      nombre_apellido, direccion, telefono, celular, fecha_nac, mail,
-    } = req.body;
+    const body = req.body || {};
+    const sets = [];
+    const params = [];
+    if (body.nombre_apellido !== undefined) {
+      params.push(body.nombre_apellido);
+      sets.push(`nomap_p = $${params.length}`);
+    }
+    for (const [campo, columna] of Object.entries(CAMPOS_PROFESOR)) {
+      if (body[campo] === undefined) continue;
+      params.push(body[campo] === "" ? null : body[campo]);
+      sets.push(`${columna} = $${params.length}`);
+    }
+    if (sets.length === 0) sets.push("nomap_p = nomap_p");
+    params.push(req.params.id);
     const { rows } = await query(
-      `UPDATE profesores SET
-        nomap_p      = COALESCE($1, nomap_p),
-        direccion_p  = COALESCE($2, direccion_p),
-        telefono_p   = COALESCE($3, telefono_p),
-        celular_p    = COALESCE($4, celular_p),
-        fecha_nac_p  = COALESCE($5, fecha_nac_p),
-        mail_p       = COALESCE($6, mail_p)
-       WHERE id_profesor = $7 RETURNING *`,
-      [nombre_apellido, direccion, telefono, celular, fecha_nac, mail, req.params.id],
+      `UPDATE profesores SET ${sets.join(", ")}
+       WHERE id_profesor = $${params.length} RETURNING *`,
+      params,
     );
     if (!rows[0])
       return reply.code(404).send({ error: "Profesor no encontrado" });
@@ -306,22 +322,54 @@ export default async function profesoresRoutes(app) {
   // POST /api/admin/profesores/:id/contratos — alta / renovación
   // Si había un contrato vigente, se cierra (rescindido, motivo "Renovación")
   // sin tocar activo_p, y se crea el nuevo en la misma transacción.
-  app.post("/:id/contratos", admin, async (req, reply) => {
+  // La fecha de alta no puede ser anterior al inicio de un contrato previo ni
+  // a la baja de uno ya cerrado: si no, quedan dos contratos superpuestos y el
+  // cálculo de sueldos de ese tramo es ambiguo. El vigente que se cierra por
+  // la renovación queda con baja = el día que arranca el nuevo (o hoy, si el
+  // nuevo arranca más adelante).
+  app.post("/:id/contratos", { ...admin, schema: { params: paramsId } }, async (req, reply) => {
     const id_profesor = req.params.id;
+    const datos = req.body || {};
     const client = await pool.connect();
     try {
+      validarDatosContrato(datos);
       await client.query("BEGIN");
+
+      // Bloquea al profesor: dos renovaciones simultáneas se hacen de a una.
+      const { rows: [prof] } = await client.query(
+        `SELECT id_profesor FROM profesores WHERE id_profesor = $1 FOR UPDATE`,
+        [id_profesor],
+      );
+      if (!prof) {
+        await client.query("ROLLBACK");
+        return reply.code(404).send({ error: "Profesor no encontrado" });
+      }
+
+      const alta = await fechaAltaEfectiva(client, datos.fecha_alta);
+      const { rows: [limite] } = await client.query(
+        `SELECT GREATEST(
+                  MAX(fecha_alta),
+                  MAX(fecha_baja) FILTER (WHERE estado <> 'vigente')
+                )::text AS desde
+         FROM contratos_profesor WHERE id_profesor = $1`,
+        [id_profesor],
+      );
+      if (limite.desde && alta < limite.desde) {
+        throw new ContratoError(
+          `La fecha de alta no puede ser anterior al ${limite.desde} (se superpondría con un contrato anterior)`,
+        );
+      }
 
       await client.query(
         `UPDATE contratos_profesor
-         SET estado = 'rescindido', fecha_baja = CURRENT_DATE,
+         SET estado = 'rescindido', fecha_baja = LEAST(CURRENT_DATE, $3::date),
              tipo_baja = 'manual', motivo_baja = 'Renovación de contrato',
              id_usuario_baja = $2
          WHERE id_profesor = $1 AND estado = 'vigente'`,
-        [id_profesor, req.user.id],
+        [id_profesor, req.user.id, alta],
       );
 
-      const contrato = await crearContrato(client, id_profesor, req.body, req.user.id);
+      const contrato = await crearContrato(client, id_profesor, { ...datos, fecha_alta: alta }, req.user.id);
       const condiciones = await obtenerCondiciones(client, contrato.id_contrato);
 
       // Un contrato nuevo implica que el profesor vuelve a estar activo

@@ -45,33 +45,41 @@ export default async function revisionesRoutes(app) {
           type: "object",
           required: ["monto"],
           properties: {
-            monto: { type: "number", exclusiveMinimum: 0 },
-            vigente_desde: { type: "string" },
+            // revision_precio.monto es numeric(12,2): máximo 9.999.999.999,99
+            monto: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1e10 },
+            vigente_desde: { type: "string", format: "date" },
           },
         },
       },
     },
     async (req, reply) => {
       const { monto, vigente_desde } = req.body;
-      const { rows: [existente] } = await query(
-        `SELECT id_precio_revision FROM revision_precio WHERE vigente_desde = COALESCE($1, CURRENT_DATE)`,
-        [vigente_desde || null],
-      );
+      try {
+        const { rows: [existente] } = await query(
+          `SELECT id_precio_revision FROM revision_precio WHERE vigente_desde = COALESCE($1, CURRENT_DATE)`,
+          [vigente_desde || null],
+        );
 
-      const { rows: [row] } = existente
-        ? await query(
-            `UPDATE revision_precio SET monto = $1 WHERE id_precio_revision = $2
-             RETURNING id_precio_revision, monto, vigente_desde, creado_en`,
-            [monto, existente.id_precio_revision],
-          )
-        : await query(
-            `INSERT INTO revision_precio (monto, vigente_desde)
-             VALUES ($1, COALESCE($2, CURRENT_DATE))
-             RETURNING id_precio_revision, monto, vigente_desde, creado_en`,
-            [monto, vigente_desde || null],
-          );
+        const { rows: [row] } = existente
+          ? await query(
+              `UPDATE revision_precio SET monto = $1 WHERE id_precio_revision = $2
+               RETURNING id_precio_revision, monto, vigente_desde, creado_en`,
+              [monto, existente.id_precio_revision],
+            )
+          : await query(
+              `INSERT INTO revision_precio (monto, vigente_desde)
+               VALUES ($1, COALESCE($2, CURRENT_DATE))
+               RETURNING id_precio_revision, monto, vigente_desde, creado_en`,
+              [monto, vigente_desde || null],
+            );
 
-      return reply.code(201).send(row);
+        return reply.code(201).send(row);
+      } catch (err) {
+        // 22007/22008 = fecha inválida; 22003 = monto fuera de rango
+        if (["22007", "22008", "22003"].includes(err.code))
+          return reply.code(400).send({ error: "Monto o fecha (vigente_desde) inválidos" });
+        throw err;
+      }
     },
   );
 }

@@ -213,18 +213,51 @@ export default async function reservasRoutes(app) {
     }
   }, async (req, reply) => {
     const { id_cliente, id_actividad, matricula, permiso_salida, permiso_fotos_redes } = req.body
+    const db = await pool.connect()
     try {
-      const { rows } = await query(
+      await db.query('BEGIN')
+      // Serializa altas del mismo cliente+actividad: el chequeo de duplicado
+      // lo hace la API (la tabla no garantiza UNIQUE en todos los entornos).
+      await db.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended('inscripcion:' || $1::text || ':' || $2::text, 0))`,
+        [id_cliente, id_actividad]
+      )
+      const { rowCount: hayCliente } = await db.query('SELECT 1 FROM clientes WHERE id_cliente = $1', [id_cliente])
+      if (!hayCliente) {
+        await db.query('ROLLBACK')
+        return reply.code(404).send({ error: 'Cliente no encontrado' })
+      }
+      const { rowCount: hayActividad } = await db.query('SELECT 1 FROM actividades WHERE id_actividad = $1', [id_actividad])
+      if (!hayActividad) {
+        await db.query('ROLLBACK')
+        return reply.code(404).send({ error: 'Actividad no encontrada' })
+      }
+      // Una inscripción por actividad (los distintos horarios de esa
+      // actividad cuelgan de la misma inscripción en inscripcion_horarios).
+      const { rowCount: yaInscripto } = await db.query(
+        'SELECT 1 FROM inscripcion WHERE id_cliente = $1 AND id_actividad = $2 LIMIT 1',
+        [id_cliente, id_actividad]
+      )
+      if (yaInscripto) {
+        await db.query('ROLLBACK')
+        return reply.code(409).send({ error: 'El cliente ya está inscripto en esta actividad' })
+      }
+      const { rows } = await db.query(
         `INSERT INTO inscripcion
            (id_cliente, id_actividad, fecha_inscripcion, matricula, permiso_salida, permiso_fotos_redes)
          VALUES ($1, $2, CURRENT_DATE, $3, $4, $5)
          RETURNING *`,
         [id_cliente, id_actividad, matricula || null, permiso_salida ?? null, permiso_fotos_redes ?? null]
       )
+      await db.query('COMMIT')
       return reply.code(201).send(rows[0])
     } catch(e) {
+      await db.query('ROLLBACK').catch(() => {})
       if (e.code === '23505') return reply.code(409).send({ error: 'El cliente ya está inscripto en esta actividad' })
+      if (e.code === '23503') return reply.code(404).send({ error: 'Cliente o actividad no encontrados' })
       throw e
+    } finally {
+      db.release()
     }
   })
 }

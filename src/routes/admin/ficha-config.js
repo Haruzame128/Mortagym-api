@@ -24,10 +24,11 @@ export default async function fichaConfigRoutes(app) {
         body: {
           type: 'object',
           required: ['nombre_gimnasio', 'direccion', 'cuit', 'condiciones'],
+          // Largos máximos = columnas de ficha_inscripcion_config (evita el 500 de Postgres).
           properties: {
-            nombre_gimnasio: { type: 'string', minLength: 1 },
-            direccion: { type: 'string', minLength: 1 },
-            cuit: { type: 'string', minLength: 1 },
+            nombre_gimnasio: { type: 'string', minLength: 1, maxLength: 150 },
+            direccion: { type: 'string', minLength: 1, maxLength: 255 },
+            cuit: { type: 'string', minLength: 1, maxLength: 30 },
             condiciones: { type: 'string', minLength: 1 },
           },
         },

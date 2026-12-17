@@ -85,11 +85,17 @@ describe('movimientos: listado/filtros/resumen', () => {
     assert.equal(r.body.egresos, 300)
     assert.equal(r.body.balance, 700)
   })
+  // El endpoint ahora es por año (?anio=, por defecto el actual) y devuelve los 12 meses:
+  // ya no mezcla marzo 2025 con marzo 2026, y cada entrada trae su anio.
   test('BUG: balance-mensual mezcla anios y no devuelve el anio (mismo "mes" para marzo 2025 y 2026)', async () => {
-    const r = await api('GET', '/api/admin/movimientos/balance-mensual', { token: admin })
-    const marzos = r.body.filter(b => b.mes === 'Mar')
-    assert.equal(marzos.length, 2)
-    assert.ok(marzos.every(b => 'anio' in b || 'año' in b || 'mes_num' in b), 'las entradas no traen el anio: no se distingue Mar 2025 de Mar 2026')
+    const r25 = await api('GET', '/api/admin/movimientos/balance-mensual?anio=2025', { token: admin })
+    const r26 = await api('GET', '/api/admin/movimientos/balance-mensual?anio=2026', { token: admin })
+    assert.equal(r25.body.length, 12); assert.equal(r26.body.length, 12)
+    const mar25 = r25.body.find(b => b.mes === 'Mar'), mar26 = r26.body.find(b => b.mes === 'Mar')
+    assert.equal(mar25.anio, 2025); assert.equal(mar26.anio, 2026)
+    assert.equal(mar25.ingresos, 2000)
+    assert.equal(mar26.ingresos, 1000)
+    assert.equal(mar26.egresos, 300)
   })
   test('anulados no aparecen en listado ni resumen', async () => {
     const [x] = await q(`SELECT id_movimiento FROM movimientos WHERE descripcion_m='d'`)
