@@ -228,14 +228,18 @@ describe('sueldos: contratos y rango', () => {
 
 describe('sueldos: pagos', () => {
   const pagar = (over = {}) => api('POST', '/api/admin/sueldos/pago', { token: admin, body: {
-    profesor_id: ids.p3, profesor_nombre: 'P3 Hora', desde: '2026-03-01', hasta: '2026-03-15', monto: 1234.5, medio_pago: 'Efectivo', ...over } })
+    profesor_id: ids.p3, profesor_nombre: 'P3 Hora', desde: '2026-03-01', hasta: '2026-03-15', medio_pago: 'Efectivo', ...over } })
+  const calculado = async (idp, d, h) => (await sueldo(idp, d, h)).body.monto_final
 
-  test('registra pago (201) + Egreso automatico con mismo monto, categoria Sueldo', async () => {
-    const r = await pagar()
+  test('registra pago (201) con el monto calculado por el sistema + Egreso automatico con mismo monto, categoria Sueldo', async () => {
+    const esperado = await calculado(ids.p3, '2026-03-01', '2026-03-15')
+    assert.ok(esperado > 0)
+    const r = await pagar({ monto: 1234.5 }) // el monto enviado se ignora
     assert.equal(r.status, 201, JSON.stringify(r.body))
+    assert.equal(Number(r.body.monto), esperado)
     const mov = await q(`SELECT * FROM movimientos WHERE tipo_m='Egreso' AND id_categoria=$1`, [ids.catSueldo])
     assert.equal(mov.length, 1)
-    assert.equal(Number(mov[0].monto_m), 1234.5)
+    assert.equal(Number(mov[0].monto_m), esperado)
     assert.equal(mov[0].origen_m, 'Automatico')
     assert.equal((await sueldo(ids.p3, '2026-03-01', '2026-03-15')).body.estado, 'Pagado')
   })
@@ -243,7 +247,7 @@ describe('sueldos: pagos', () => {
     assert.equal((await pagar()).status, 409)
     assert.equal((await pagar({ desde: '2026-03-15', hasta: '2026-03-20' })).status, 409)
     assert.equal((await pagar({ desde: '2026-02-20', hasta: '2026-03-01' })).status, 409)
-    assert.equal((await pagar({ desde: '2026-03-16', hasta: '2026-03-31', monto: 10 })).status, 201)
+    assert.equal((await pagar({ desde: '2026-03-16', hasta: '2026-03-31' })).status, 201)
     const cnt = await q(`SELECT count(*)::int n FROM movimientos WHERE id_categoria=$1`, [ids.catSueldo])
     assert.equal(cnt[0].n, 2)
   })
@@ -252,9 +256,12 @@ describe('sueldos: pagos', () => {
     // documenta el comportamiento actual: Pagado aunque 04-01..04-10 no este pago
     assert.equal(l.find(s => s.profesor_id === ids.p3).estado, 'Pendiente', 'queda Pagado con tramo 04-01..04-10 sin pagar')
   })
-  test('validaciones: faltantes, monto<=0, formato', async () => {
-    assert.equal((await pagar({ monto: 0 })).status, 400)
-    assert.equal((await pagar({ monto: -5, desde: '2026-05-01', hasta: '2026-05-10' })).status, 400)
+  test('validaciones: periodo con sueldo $0 o sin contrato, faltantes, formato', async () => {
+    // P1 cobra por alumno que paga: en 2027 no hay pagos de alumnos => $0
+    const cero = await pagar({ profesor_id: ids.p1, desde: '2027-02-01', hasta: '2027-02-28' })
+    assert.equal(cero.status, 400, JSON.stringify(cero.body))
+    // P7 no tenia contrato antes de junio 2026
+    assert.equal((await pagar({ profesor_id: ids.p7, desde: '2026-03-01', hasta: '2026-03-31' })).status, 400)
     assert.equal((await pagar({ medio_pago: undefined, desde: '2026-05-01', hasta: '2026-05-10' })).status, 400)
     assert.equal((await pagar({ desde: '1/5/2026', hasta: '2026-05-10' })).status, 400)
   })
@@ -262,9 +269,11 @@ describe('sueldos: pagos', () => {
     const r = await pagar({ desde: '2026-06-30', hasta: '2026-06-01', monto: 5 })
     assert.equal(r.status, 400, `devolvio ${r.status}`)
   })
-  test('BUG: monto no numerico ("abc") deberia ser 400, no 500', async () => {
+  test('monto no numerico ("abc") se ignora: se guarda el calculado', async () => {
+    const esperado = await calculado(ids.p3, '2026-07-01', '2026-07-10')
     const r = await pagar({ monto: 'abc', desde: '2026-07-01', hasta: '2026-07-10' })
-    assert.equal(r.status, 400, `devolvio ${r.status}`)
+    assert.equal(r.status, 201, JSON.stringify(r.body))
+    assert.equal(Number(r.body.monto), esperado)
   })
   test('BUG: fecha inexistente 2026-02-30 deberia ser 400, no 500', async () => {
     const r = await pagar({ desde: '2026-02-30', hasta: '2026-03-01', monto: 5 })
@@ -281,24 +290,33 @@ describe('sueldos: pagos', () => {
     assert.equal(despues, antes, 'la transaccion debe revertir el sueldo si falla el movimiento')
     assert.equal(r.status, 400, `devolvio ${r.status} (medio_pago no se valida)`)
   })
-  test('decimales: monto con 3 decimales se redondea igual en sueldo y movimiento', async () => {
-    const r = await pagar({ monto: 100.456, desde: '2026-10-01', hasta: '2026-10-10' })
-    assert.equal(r.status, 201)
-    const sp = await q(`SELECT monto FROM sueldos_pagados WHERE fecha_desde='2026-10-01'`)
-    const mv = await q(`SELECT monto_m FROM movimientos WHERE descripcion_m LIKE '%2026-10-01%'`)
-    assert.equal(Number(sp[0].monto), 100.46)
-    assert.equal(Number(mv[0].monto_m), 100.46)
+  test('decimales: el calculo 10.005 se guarda 10.01 igual en sueldo y movimiento', async () => {
+    const r = await pagar({ profesor_id: ids.p4, monto: 100.456, desde: '2026-03-01', hasta: '2026-03-31' })
+    assert.equal(r.status, 201, JSON.stringify(r.body))
+    const sp = await q(`SELECT monto FROM sueldos_pagados WHERE id_profesor=$1 AND fecha_desde='2026-03-01'`, [ids.p4])
+    const mv = await q(`SELECT monto_m FROM movimientos WHERE descripcion_m LIKE '%P4%2026-03-01%'`)
+    assert.equal(Number(sp[0].monto), 10.01)
+    assert.equal(Number(mv[0].monto_m), 10.01)
   })
-  test('RIESGO: el monto del pago lo manda el cliente y no se contrasta con el calculo', async () => {
+  test('el monto del pago no lo decide el cliente: se guarda el calculado', async () => {
+    const esperado = await calculado(ids.p5, '2026-11-01', '2026-11-30')
     const r = await pagar({ profesor_id: ids.p5, monto: 99999999, desde: '2026-11-01', hasta: '2026-11-30' })
-    assert.notEqual(r.status, 201, 'acepta cualquier monto (p5 ni siquiera tenia nada para liquidar en noviembre)')
+    if (esperado > 0) {
+      assert.equal(r.status, 201, JSON.stringify(r.body))
+      assert.equal(Number(r.body.monto), esperado)
+    } else {
+      assert.equal(r.status, 400)
+    }
+    const [x] = await q(`SELECT count(*)::int n FROM sueldos_pagados WHERE monto = 99999999`)
+    assert.equal(x.n, 0)
   })
   test('sin categoria "Sueldo" el pago la crea y genera igual el Egreso en caja', async () => {
     await q(`UPDATE categorias_movimiento SET nombre_cm='SueldoX' WHERE id_categoria=$1`, [ids.catSueldo])
     try {
-      const r = await pagar({ profesor_id: ids.p4, profesor_nombre: 'P4', desde: '2026-12-01', hasta: '2026-12-10' })
+      const r = await pagar({ desde: '2026-12-01', hasta: '2026-12-10' })
       const mv = await q(`SELECT count(*)::int n FROM movimientos WHERE descripcion_m LIKE '%2026-12-01%'`)
-      assert.ok(r.status !== 201 || mv[0].n === 1, `201 sin movimiento de caja (movs=${mv[0].n})`)
+      assert.equal(r.status, 201, JSON.stringify(r.body))
+      assert.equal(mv[0].n, 1, `201 sin movimiento de caja (movs=${mv[0].n})`)
     } finally {
       // volver a la categoria original: los movimientos de la creada pasan a ella
       await q(`UPDATE movimientos SET id_categoria=$1 WHERE id_categoria IN (SELECT id_categoria FROM categorias_movimiento WHERE nombre_cm='Sueldo' AND tipo_cm='Egreso')`, [ids.catSueldo])
@@ -307,18 +325,18 @@ describe('sueldos: pagos', () => {
     }
   })
   test('concurrencia: 6 pagos identicos simultaneos -> 1 solo sueldo, el resto 409 (no 500)', async () => {
-    const body = { profesor_id: ids.p2, profesor_nombre: 'P2', desde: '2027-01-01', hasta: '2027-01-31', monto: 50, medio_pago: 'Efectivo' }
+    const body = { profesor_id: ids.p3, desde: '2027-01-01', hasta: '2027-01-31', medio_pago: 'Efectivo' }
     const rs = await Promise.all(Array.from({ length: 6 }, () => api('POST', '/api/admin/sueldos/pago', { token: admin, body })))
-    const n = (await q(`SELECT count(*)::int n FROM sueldos_pagados WHERE id_profesor=$1 AND fecha_desde='2027-01-01'`, [ids.p2]))[0].n
+    const n = (await q(`SELECT count(*)::int n FROM sueldos_pagados WHERE id_profesor=$1 AND fecha_desde='2027-01-01'`, [ids.p3]))[0].n
     const mov = (await q(`SELECT count(*)::int n FROM movimientos WHERE descripcion_m LIKE '%2027-01-01%'`))[0].n
     assert.equal(n, 1)
     assert.equal(mov, 1)
     assert.deepEqual(rs.map(r => r.status).filter(s => s !== 201 && s !== 409), [], `statuses: ${rs.map(r => r.status)}`)
   })
-  test('BUG(race): pagos superpuestos NO identicos simultaneos duplican el tramo', async () => {
-    const mk = (d, h) => api('POST', '/api/admin/sueldos/pago', { token: admin, body: { profesor_id: ids.p2, profesor_nombre: 'P2', desde: d, hasta: h, monto: 50, medio_pago: 'Efectivo' } })
+  test('concurrencia: pagos superpuestos NO identicos simultaneos -> se guarda 1 solo', async () => {
+    const mk = (d, h) => api('POST', '/api/admin/sueldos/pago', { token: admin, body: { profesor_id: ids.p3, desde: d, hasta: h, medio_pago: 'Efectivo' } })
     await Promise.all([mk('2027-03-01', '2027-03-20'), mk('2027-03-10', '2027-03-31'), mk('2027-03-05', '2027-03-25')])
-    const n = (await q(`SELECT count(*)::int n FROM sueldos_pagados WHERE id_profesor=$1 AND fecha_desde >= '2027-03-01' AND fecha_desde < '2027-04-01'`, [ids.p2]))[0].n
+    const n = (await q(`SELECT count(*)::int n FROM sueldos_pagados WHERE id_profesor=$1 AND fecha_desde >= '2027-03-01' AND fecha_desde < '2027-04-01'`, [ids.p3]))[0].n
     assert.equal(n, 1, `se guardaron ${n} pagos superpuestos (SELECT sin lock ni exclusion constraint)`)
   })
   test('historial lista los pagos', async () => {

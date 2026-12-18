@@ -537,18 +537,20 @@ export default async function sueldosRoutes(app) {
   })
 
   // POST /api/admin/sueldos/pago — Registrar pago de sueldo
+  // El monto lo calcula el servidor (mismo cálculo que el detalle). Si el
+  // cliente manda `monto`, se ignora: no se puede pagar otro número.
   app.post('/pago', {
     ...admin,
     schema: {
       body: {
         type: 'object',
-        required: ['profesor_id', 'desde', 'hasta', 'monto', 'medio_pago'],
+        required: ['profesor_id', 'desde', 'hasta', 'medio_pago'],
         properties: {
           profesor_id:        { type: 'integer', minimum: 1 },
           profesor_nombre:    { type: ['string', 'null'], maxLength: 255 },
           desde:              { type: 'string', format: 'date' },
           hasta:              { type: 'string', format: 'date' },
-          monto:              { type: 'number', exclusiveMinimum: 0, maximum: 9999999999 },
+          monto:              {}, // ignorado (compatibilidad con front viejo)
           medio_pago:         { type: 'string', enum: MEDIOS_PAGO },
           numero_comprobante: { type: ['string', 'null'], maxLength: 100 },
           observaciones:      { type: ['string', 'null'] },
@@ -559,24 +561,32 @@ export default async function sueldosRoutes(app) {
     },
   }, async (req, reply) => {
     const {
-      profesor_id, desde, hasta, medio_pago, numero_comprobante, observaciones, fecha, detalle,
+      profesor_id, desde, hasta, medio_pago, numero_comprobante, observaciones, fecha,
     } = req.body
-    let { profesor_nombre } = req.body
-    // 2 decimales (numeric(12,2)): evita 10.005 guardado distinto de lo mostrado
-    const monto = Math.round(Number(req.body.monto) * 100) / 100
 
-    if (hasta < desde) {
-      return reply.code(400).send({ error: 'La fecha hasta no puede ser anterior a la fecha desde' })
-    }
+    const rango = validarRango(desde, hasta)
+    if (rango.error) return reply.code(400).send({ error: rango.error })
     const { rows: [prof] } = await query(`SELECT nomap_p FROM profesores WHERE id_profesor = $1`, [profesor_id])
     if (!prof) return reply.code(404).send({ error: 'Profesor no encontrado' })
-    profesor_nombre = prof.nomap_p
+    const profesor_nombre = prof.nomap_p
 
-    // Sin columna propia para guardar el detalle del cálculo, lo dejamos
-    // en observaciones (si el usuario no cargó una propia) para que el
-    // número siga siendo reproducible aunque después se anule un movimiento.
-    const observacionesFinal = observaciones
-      || (detalle ? `Detalle del cálculo: ${JSON.stringify(detalle)}` : null)
+    const calculo = await calcularSueldo(profesor_id, rango.fechaInicio, rango.fechaFinExcl)
+    if (!calculo) {
+      return reply.code(400).send({ error: 'El profesor no tenía contrato vigente en ese período' })
+    }
+    const monto = redondear2(calculo.monto_final)
+    if (!(monto > 0)) {
+      return reply.code(400).send({ error: 'El sueldo calculado para ese período es $0: no hay nada para pagar' })
+    }
+
+    // Sin columna propia para el detalle del cálculo, se guarda un resumen
+    // en observaciones (si el usuario no cargó una propia) para que el número
+    // siga siendo reproducible.
+    const resumen = calculo.condiciones.map(c => ({
+      disciplina: c.disciplina, modalidad: c.modalidad, valor: c.valor,
+      desde: c.desde, hasta: c.hasta, monto: c.monto,
+    }))
+    const observacionesFinal = observaciones || `Detalle del cálculo: ${JSON.stringify(resumen)}`
 
     const client = await pool.connect()
     try {
