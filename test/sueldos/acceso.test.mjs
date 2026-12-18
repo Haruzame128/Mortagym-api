@@ -9,7 +9,7 @@ const verificar = (dni, extra = {}, headers = key) => api('POST', '/api/acceso/v
 // Crea un cliente con una suscripcion; fecha_s relativa al mes actual (CURRENT_DATE de la BD, zona Buenos Aires)
 const mkCliente = async (dni, { activoU = true, activoC = true, pago = true, entradas = 4, mesOffset = 0, nombre = 'Cli ' + dni } = {}) => {
   const [{ id_usuario }] = await q(`INSERT INTO usuarios (dni_u,password_u,rol_u,activo_u) VALUES ($1,'x','Cliente',$2) RETURNING id_usuario`, [dni, activoU])
-  const [{ id_cliente }] = await q(`INSERT INTO clientes (id_usuario,nomap_c,activo_c) VALUES ($1,$2,$3) RETURNING id_cliente`, [id_usuario, nombre, activoC])
+  const [{ id_cliente }] = await q(`INSERT INTO clientes (id_usuario,nomap_c,activo_c,venc_ficha_medica) VALUES ($1,$2,$3,CURRENT_DATE + 365) RETURNING id_cliente`, [id_usuario, nombre, activoC])
   const [d] = await q(`SELECT id_disciplina FROM disciplinas LIMIT 1`)
   const [a] = await q(`SELECT id_actividad FROM actividades LIMIT 1`)
   const [{ id_inscripto }] = await q(`INSERT INTO inscripcion (id_cliente,id_actividad,fecha_inscripcion) VALUES ($1,$2,CURRENT_DATE) RETURNING id_inscripto`, [id_cliente, a.id_actividad])
@@ -86,7 +86,7 @@ describe('acceso: reglas de entrada', () => {
     assert.equal((await verificar('30000007')).body.motivo, 'sin_entradas')
     assert.equal((await verificar('30000008')).body.motivo, 'vencida')
     const [{ id_usuario }] = await q(`INSERT INTO usuarios (dni_u,password_u,rol_u,activo_u) VALUES (30000009,'x','Cliente',true) RETURNING id_usuario`)
-    await q(`INSERT INTO clientes (id_usuario,nomap_c,activo_c) VALUES ($1,'sin susc',true)`, [id_usuario])
+    await q(`INSERT INTO clientes (id_usuario,nomap_c,activo_c,venc_ficha_medica) VALUES ($1,'sin susc',true,CURRENT_DATE + 365)`, [id_usuario])
     assert.equal((await verificar('30000009')).body.motivo, 'sin_suscripcion')
   })
   test('ultima entrada: pasa de 1 a 0 y la siguiente se deniega', async () => {
@@ -136,6 +136,14 @@ describe('acceso: reglas de entrada', () => {
     assert.equal(Number(s.entradas_restantes), 4)
     await q(`UPDATE clientes SET venc_ficha_medica = CURRENT_DATE WHERE id_cliente=$1`, [c.id_cliente])
     assert.equal((await verificar('30000011')).body.motivo, 'ok')
+  })
+  test('sin apto medico cargado -> no entra y no descuenta', async () => {
+    const c = await mkCliente(30000016)
+    await q(`UPDATE clientes SET venc_ficha_medica = NULL WHERE id_cliente=$1`, [c.id_cliente])
+    const r = await verificar('30000016')
+    assert.equal(r.body.permitido, false); assert.equal(r.body.motivo, 'sin_apto')
+    const [s] = await q(`SELECT entradas_restantes FROM suscripciones WHERE id_suscripcion=$1`, [c.id_suscripcion])
+    assert.equal(Number(s.entradas_restantes), 4)
   })
   test('doble pasada seguida consume 1 sola entrada', async () => {
     const c = await mkCliente(30000012, { entradas: 8 })

@@ -94,8 +94,16 @@ export default async function accesoRoutes(app) {
         }, cliente.id_cliente)
       }
 
-      // Apto médico vencido -> no entra (sin fecha cargada no se bloquea)
-      if (cliente.venc_ficha_medica) {
+      // Sin apto médico cargado o vencido -> no entra
+      if (!cliente.venc_ficha_medica) {
+        return responder({
+          permitido: false,
+          motivo: 'sin_apto',
+          mensaje: 'No tiene apto médico cargado',
+          cliente: datosCliente,
+        }, cliente.id_cliente)
+      }
+      {
         const { rows: [{ vencido }] } = await db.query(
           `SELECT $1::date < CURRENT_DATE AS vencido`, [cliente.venc_ficha_medica])
         if (vencido) {
