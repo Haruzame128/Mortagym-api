@@ -17,8 +17,8 @@ const LOCK_ACCESO_CLIENTE = 1001
 export default async function accesoRoutes(app) {
 
   // POST /api/acceso/verificar
-  // Recibe { dni } — lo llama el agente local ya resuelta la huella a un
-  // DNI. Devuelve si el cliente puede ingresar y por qué, y descuenta 1
+  // Recibe { dni } (el agente local ya resolvió la huella a un DNI) o
+  // { llave } (código del llavero leído por el molinete). Devuelve si el cliente puede ingresar y por qué, y descuenta 1
   // entrada si corresponde. Cada intento (autorizado o no) queda registrado
   // en asistencia_cliente para poder auditarlo.
   app.post('/verificar', {
@@ -26,24 +26,44 @@ export default async function accesoRoutes(app) {
     schema: {
       body: {
         type: 'object',
-        required: ['dni'],
+        anyOf: [{ required: ['dni'] }, { required: ['llave'] }],
         properties: {
           dni: { type: ['string', 'integer'], minLength: 1 },
+          llave: { type: 'string', pattern: '^[0-9A-Za-z]{1,50}$' },
           metodo: { type: 'string' },
         }
       }
     }
   }, async (req, reply) => {
-    const dniTexto = String(req.body.dni).trim()
+    const { llave } = req.body
+    let dniTexto
+    if (llave !== undefined) {
+      const { rows: [duenio] } = await query(`
+        SELECT u.dni_u FROM clientes c
+        JOIN usuarios u ON u.id_usuario = c.id_usuario
+        WHERE c.llave_acceso_c = $1
+      `, [llave])
+      // Sin dueño no hay DNI que auditar (igual que una huella no reconocida)
+      if (!duenio) {
+        return reply.send({
+          permitido: false,
+          motivo: 'llave_no_registrada',
+          mensaje: 'La llave no está asignada a ningún socio',
+          cliente: null,
+        })
+      }
+      dniTexto = String(duenio.dni_u)
+    } else {
+      dniTexto = String(req.body.dni).trim()
+    }
     // dni_u es int4: algo que no sea un número válido no puede existir
     if (!/^\d{1,10}$/.test(dniTexto) || Number(dniTexto) > 2147483647) {
       return reply.code(400).send({ error: 'DNI inválido' })
     }
     const dni = Number(dniTexto)
-    // Con qué se identificó esta vez — hoy siempre 'huella' (el ingreso por
-    // PIN todavía requiere integrar el teclado del molinete), pero el campo
-    // ya se acepta y se registra para cuando esté esa parte.
-    const metodo = req.body.metodo === 'pin' ? 'pin' : 'huella'
+    // Con qué se identificó esta vez. El ingreso por PIN todavía requiere
+    // integrar un teclado, pero el campo ya se acepta y se registra.
+    const metodo = llave !== undefined ? 'llave' : req.body.metodo === 'pin' ? 'pin' : 'huella'
 
     const db = await pool.connect()
     try {

@@ -503,6 +503,35 @@ export default async function clientesRoutes(app) {
     }
   })
 
+  // PUT /api/admin/clientes/:id/llave — llavero para el molinete. El código lo
+  // lee el agente local al pasar la llave. Con llave=null se quita.
+  app.put('/:id/llave', {
+    ...admin,
+    schema: {
+      body: {
+        type: 'object',
+        required: ['llave'],
+        properties: {
+          llave: { type: ['string', 'null'], pattern: '^[0-9A-Za-z]{1,50}$' },
+        }
+      }
+    }
+  }, async (req, reply) => {
+    const { llave } = req.body
+    try {
+      const { rows } = await query(
+        `UPDATE clientes SET llave_acceso_c = $1 WHERE id_cliente = $2 RETURNING id_cliente, llave_acceso_c`,
+        [llave, req.params.id]
+      )
+      if (!rows[0]) return reply.code(404).send({ error: 'Cliente no encontrado' })
+      return rows[0]
+    } catch (e) {
+      if (e.code !== '23505') throw e
+      const { rows: [duenio] } = await query(`SELECT nomap_c FROM clientes WHERE llave_acceso_c = $1`, [llave])
+      return reply.code(409).send({ error: `Esa llave ya está asignada a ${duenio?.nomap_c || 'otro cliente'}` })
+    }
+  })
+
   // PUT /api/admin/clientes/:id/apto-medico
   // Registra la entrega del certificado médico físico. El vencimiento se
   // calcula solo (un año desde la entrega) — no se tipea a mano. Con

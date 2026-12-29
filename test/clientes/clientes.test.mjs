@@ -284,6 +284,22 @@ test('PIN: formato, unicidad (409), quitar con null, 404', async () => {
   assert.equal((await api('PUT', `${A}/99999/pin`, { token: S.admin, body: { pin: '1234' } })).status, 404)
 })
 
+test('llave: asignar, unicidad (409 con el nombre del dueño), quitar, formato, 404 y permisos', async () => {
+  const a = (await api('POST', A, { token: S.admin, body: nuevo(9111) })).body
+  const b = (await api('POST', A, { token: S.admin, body: nuevo(9112) })).body
+  const poner = (id, llave, token = S.recep) => api('PUT', `${A}/${id}/llave`, { token, body: { llave } })
+  assert.equal((await poner(a.id_cliente, '47001C45CA')).body.llave_acceso_c, '47001C45CA')
+  const dup = await poner(b.id_cliente, '47001C45CA')
+  assert.equal(dup.status, 409); assert.ok(dup.body.error.includes(a.nombre_apellido), dup.body.error)
+  assert.equal((await poner(a.id_cliente, null)).body.llave_acceso_c, null)
+  assert.equal((await poner(b.id_cliente, '47001C45CA')).status, 200)
+  assert.equal((await poner(a.id_cliente, ';47?')).status, 400)
+  assert.equal((await poner(a.id_cliente, '')).status, 400)
+  assert.equal((await api('PUT', `${A}/${a.id_cliente}/llave`, { token: S.admin, body: {} })).status, 400)
+  assert.equal((await poner(99999, 'ABC1')).status, 404)
+  assert.equal((await poner(a.id_cliente, 'ABC1', S.cliente)).status, 403)
+})
+
 test('PIN: se guarda en texto plano y se devuelve en listados (riesgo de seguridad)', { todo: 'RIESGO: PIN en claro, expuesto en GET /clientes y /exportar-huellas' }, async () => {
   const a = (await api('POST', A, { token: S.admin, body: nuevo(9103) })).body.id_cliente
   await api('PUT', `${A}/${a}/pin`, { token: S.admin, body: { pin: '4321' } })

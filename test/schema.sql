@@ -107,7 +107,8 @@ CREATE TABLE "clientes" (
   "tutor_nombre_c" varchar(255),
   "tutor_dni_c" int4,
   "tutor_parentesco_c" varchar(50),
-  "origen_c" varchar(30)
+  "origen_c" varchar(30),
+  "llave_acceso_c" varchar(50)
 );
 
 CREATE TABLE "contrato_condiciones" (
@@ -643,6 +644,7 @@ ALTER TABLE "profesores" ADD CONSTRAINT "Profesores_id_usuario_key" UNIQUE (id_u
 ALTER TABLE "categorias_ejercicio" ADD CONSTRAINT "categorias_ejercicio_nombre_categoria_key" UNIQUE (nombre_categoria);
 ALTER TABLE "categorias_movimiento" ADD CONSTRAINT "categorias_movimiento_nombre_cm_tipo_cm_key" UNIQUE (nombre_cm, tipo_cm);
 ALTER TABLE "clientes" ADD CONSTRAINT "clientes_pin_acceso_c_unique" UNIQUE (pin_acceso_c);
+ALTER TABLE "clientes" ADD CONSTRAINT "clientes_llave_acceso_c_unique" UNIQUE (llave_acceso_c);
 ALTER TABLE "ficha_medica" ADD CONSTRAINT "ficha_medica_id_cliente_unique" UNIQUE (id_cliente);
 ALTER TABLE "permisos" ADD CONSTRAINT "permisos_clave_key" UNIQUE (clave);
 ALTER TABLE "progreso" ADD CONSTRAINT "progreso_rutina_semana_unique" UNIQUE (id_rutina, semana_p);
@@ -657,7 +659,7 @@ ALTER TABLE "cronograma" ADD CONSTRAINT "Cronograma_mes_C_check" CHECK (((mes_c)
 ALTER TABLE "horarios" ADD CONSTRAINT "Horarios_dia_H_check" CHECK (((dia_h)::text = ANY ((ARRAY['Lunes'::character varying, 'Martes'::character varying, 'Miercoles'::character varying, 'Jueves'::character varying, 'Viernes'::character varying, 'Sabado'::character varying])::text[])));
 ALTER TABLE "suscripciones" ADD CONSTRAINT "Suscripciones_tipo_pago_S_check" CHECK (((tipo_pago_s)::text = ANY ((ARRAY['efectivo'::character varying, 'transferencia'::character varying, 'tarjeta'::character varying, 'mercadopago'::character varying])::text[])));
 ALTER TABLE "actividades" ADD CONSTRAINT "actividades_tipo_a_check" CHECK (((tipo_a)::text = ANY ((ARRAY['fijo'::character varying, 'variable'::character varying])::text[])));
-ALTER TABLE "asistencia_cliente" ADD CONSTRAINT "asistencia_cliente_metodo_check" CHECK (((metodo)::text = ANY ((ARRAY['huella'::character varying, 'pin'::character varying])::text[])));
+ALTER TABLE "asistencia_cliente" ADD CONSTRAINT "asistencia_cliente_metodo_check" CHECK (((metodo)::text = ANY ((ARRAY['huella'::character varying, 'pin'::character varying, 'llave'::character varying])::text[])));
 ALTER TABLE "categorias_movimiento" ADD CONSTRAINT "categorias_movimiento_tipo_cm_check" CHECK (((tipo_cm)::text = ANY ((ARRAY['Ingreso'::character varying, 'Egreso'::character varying])::text[])));
 ALTER TABLE "clientes" ADD CONSTRAINT "clientes_tipo_baja_check" CHECK (((tipo_baja)::text = ANY ((ARRAY['manual'::character varying, 'automatica'::character varying])::text[])));
 ALTER TABLE "contrato_condiciones" ADD CONSTRAINT "condiciones_modalidad_check" CHECK (((modalidad)::text = ANY ((ARRAY['porcentaje'::character varying, 'por_hora'::character varying, 'monto_fijo'::character varying])::text[])));
